@@ -242,7 +242,7 @@ def _dem_provider_classes():
                 "Qgis2threejs.core.demprovider"):
         try:
             m = __import__(mod, fromlist=["x"])
-        except Exception:
+        except Exception:  # nosec B112 - a module this Qgis2threejs lacks is skipped
             continue
         base = getattr(m, "DEMProviderBase", None)
         if base is not None and "readValue" in base.__dict__:

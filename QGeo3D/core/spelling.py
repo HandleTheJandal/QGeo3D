@@ -11,7 +11,7 @@ from qgis.PyQt.QtCore import QEvent, QObject
 from qgis.PyQt.QtWidgets import (QAbstractButton, QApplication, QComboBox, QGroupBox, QLabel,
                                  QTableWidget, QTabWidget, QTreeWidget, QWidget)
 
-_SHOW = getattr(getattr(QEvent, "Type", QEvent), "Show", None) or QEvent.Show
+_SHOW = QEvent.Type.Show
 _US = [(re.compile(r"\b([Cc])olour"), r"\1olor"), (re.compile(r"\bCOLOUR"), "COLOR")]
 
 

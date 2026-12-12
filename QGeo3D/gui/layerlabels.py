@@ -94,14 +94,14 @@ def symbol_colours(ml):
             syms = r.symbolsForFeature(f, ctx)
             if syms:
                 return syms[0].color().name()
-        except Exception:
+        except Exception:  # nosec B110 - no symbol colour: labels use the default
             pass
         return None
 
     def done():
         try:
             r.stopRender(ctx)
-        except Exception:
+        except Exception:  # nosec B110 - the renderer may already be stopped
             pass
     return colour_of, done
 

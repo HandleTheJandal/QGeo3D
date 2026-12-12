@@ -88,7 +88,7 @@ class LegendWindow(QWidget):
                 s = w.settings.getLayer(lid) if w is not None else None
                 if s is not None and getattr(s, "visible", False):
                     out.append(lid)
-            except Exception:
+            except Exception:  # nosec B112 - a layer that went away is left out
                 continue
         return out
 

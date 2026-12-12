@@ -402,7 +402,7 @@ def country_at(lon, lat):
                 if g.Contains(pt):
                     return code
             return None
-    except Exception:
+    except Exception:  # nosec B110 - no area answer: fall back to the country boxes
         pass
     for code, b in _COUNTRY_BOXES:
         if b[0] <= lon <= b[2] and b[1] <= lat <= b[3]:

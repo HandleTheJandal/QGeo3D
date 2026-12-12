@@ -187,7 +187,7 @@ class ProjectState(QObject):
         if str(mid).startswith("built"):
             try:
                 src = self.plugin.dock.wireframeGpkg() or src
-            except Exception:
+            except Exception:  # nosec B110 - no wireframe file: the strings file is kept
                 pass
         return src
 

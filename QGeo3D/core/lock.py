@@ -55,7 +55,7 @@ def why_not(ml):
             return "In a protected folder: QGeo 3D writes nothing there."
         if ml.readOnly() or not ml.supportsEditing():
             return "This layer can't be edited."
-    except Exception:
+    except Exception:  # nosec B110 - no reason found: editing isn't blocked
         pass
     return ""
 

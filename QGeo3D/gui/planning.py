@@ -550,7 +550,7 @@ class Planner(QObject):
                 continue
             try:
                 A, B = PL.segments_from_payload(json.loads(spec))
-            except Exception:
+            except Exception:  # nosec B112 - a target that can't be read is skipped
                 continue
             if len(A):
                 out[name] = (A, B)

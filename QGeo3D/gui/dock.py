@@ -3485,7 +3485,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             lname = next((q.split("=", 1)[1] for q in src[1:] if q.lower().startswith("layername=")), "")
             if sl is not None and n(src[0]) == n(self.store.path) and lname == "strings":
                 return "store"
-        except Exception:
+        except Exception:  # nosec B110 - a layer that went away is not the strings layer
             pass
         return ml.id()
 

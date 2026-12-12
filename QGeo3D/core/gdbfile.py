@@ -59,7 +59,7 @@ def summary(path):
                     x, y = st["_PJ_X"], st["_PJ_Y"]
                     crs_name = (st.get("_PJ_NAME") or "").strip('"')
                     break
-        except Exception:
+        except Exception:  # nosec B110 - a database without this header still reads
             pass
         try:
             cc = db.coordinate_channels or {}
@@ -80,7 +80,7 @@ def summary(path):
             if x:
                 try:
                     rows += len(db.read(ln, x))
-                except Exception:
+                except Exception:  # nosec B110 - a line that can't be read isn't counted
                     pass
         return {"lines": list(db.line_names), "channels": names, "x": x, "y": y, "z": z,
                 "crs": epsg_from_name(crs_name), "crs_name": crs_name, "rows": rows}
@@ -112,7 +112,7 @@ def sample_xyz(path, x, y, z=None, n=2000):
         for ln in db.line_names:
             try:
                 X, Y = _clean(db.read(ln, x)), _clean(db.read(ln, y))
-            except Exception:
+            except Exception:  # nosec B112 - a line that can't be read is skipped
                 continue
             k = np.isfinite(X) & np.isfinite(Y)
             pts.append(np.column_stack([X[k], Y[k], np.zeros(k.sum())]))
@@ -210,7 +210,7 @@ def write_gpkg(path, out, crs_wkt, x, y, z=None, name=None):
                     continue
                 try:
                     a = db.read(ln, c)
-                except Exception:
+                except Exception:  # nosec B112 - a channel that can't be read is skipped
                     continue
                 if len(a) != n:
                     continue                          # a channel at another fiducial rate: left out of this line

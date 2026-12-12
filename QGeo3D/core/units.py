@@ -15,11 +15,8 @@ def m_per_unit(crs=None):
         if not c.isValid():
             return 1.0
         u = c.mapUnits()
-        try:
-            metres = Qgis.DistanceUnit.Meters
-            degrees = Qgis.DistanceUnit.Degrees
-        except AttributeError:                       # older QGIS 3
-            metres, degrees = QgsUnitTypes.DistanceMeters, QgsUnitTypes.DistanceDegrees
+        metres = Qgis.DistanceUnit.Meters               # (QGIS 3.30 and later)
+        degrees = Qgis.DistanceUnit.Degrees
         if u == degrees:
             return 1.0
         f = float(QgsUnitTypes.fromUnitToUnitFactor(u, metres))
@@ -92,7 +89,7 @@ def tonnage(prj=None):
         if raw:
             d = json.loads(raw)
             s.update({k: d[k] for k in ("mode", "sg", "tf") if k in d})
-    except Exception:
+    except Exception:  # nosec B110 - an unreadable setting keeps the defaults
         pass
     if s["mode"] not in ("t", "st", "tf"):
         s["mode"] = "t"

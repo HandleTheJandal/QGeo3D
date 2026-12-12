@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 0.17.1
+- Passes the plugins.qgis.org security and Qt6 scan (0.17.0 was held back by it); no change in behaviour
+
 ## 0.17.0
 - Drillhole planning (Section tab): plan from a target on a wireframe or string, or from a collar; collar on a DEM, a wireframe, a fixed RL or a fixed length; lift and drift; hole prefix and spacing; new GeoPackage by default; collar and survey CSV export
 - Wireframing: tie lines guide links and caps; crossing-free linking; Validate finds crossing triangles and cracks (Repair) and splits separate pieces; wireframes follow their strings; delete triangle / selected / object; undo and redo

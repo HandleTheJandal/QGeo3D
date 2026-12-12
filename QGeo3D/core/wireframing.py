@@ -977,8 +977,8 @@ def link_best(a, b, closed, ia0, ib0, V, others=(), tries=None):
     if others:                                   # only what is near this link can cross it
         lo, hi = np.minimum(a.min(axis=0), b.min(axis=0)), np.maximum(a.max(axis=0), b.max(axis=0))
         pad = 1e-6 * float((hi - lo).max() or 1.0)
-        O = np.asarray(V, float)[np.array(others, np.int64)]
-        near = np.all((O.max(axis=1) >= lo - pad) & (O.min(axis=1) <= hi + pad), axis=1)
+        Ot = np.asarray(V, float)[np.array(others, np.int64)]
+        near = np.all((Ot.max(axis=1) >= lo - pad) & (Ot.min(axis=1) <= hi + pad), axis=1)
         others = [t for t, k in zip(others, near) if k]
     for cost, tris in (cands[:tries] if tries else cands):
         if not tris:

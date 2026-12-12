@@ -1580,7 +1580,7 @@ class QGeo3DPlugin:
         if vt is not None:
             try:
                 vt.pushMessage(text, level, duration)
-            except Exception:
+            except Exception:  # nosec B110 - the 3D window may be closing; the message is still logged
                 pass
         log(text, level)
 

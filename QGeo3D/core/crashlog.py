@@ -67,7 +67,7 @@ def note(text):
         try:
             _fh.write(f"{datetime.datetime.now():%H:%M:%S} {text}\n")
             _fh.flush()
-        except Exception:
+        except Exception:  # nosec B110 - the crash record must never fail
             pass
 
 
@@ -80,6 +80,6 @@ def stop():
         _fh.flush()
         faulthandler.disable()
         _fh.close()
-    except Exception:
+    except Exception:  # nosec B110 - closing the crash record must never fail
         pass
     _fh = None
