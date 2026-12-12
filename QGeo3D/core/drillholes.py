@@ -12,7 +12,7 @@ import collections
 import datetime
 import os
 
-from osgeo import ogr, osr
+from osgeo import ogr
 
 from . import desurvey as DS
 from .mmdat import read_dat_dicts, read_dhdb

@@ -58,10 +58,6 @@ class Section:
         """Signed perpendicular distance of a map point from the section plane (+ = away)."""
         return (x - self.a[0]) * self.n[0] + (y - self.a[1]) * self.n[1]
 
-    def chainage(self, x, y):
-        """Distance along A->B of the projection of a map point."""
-        return (x - self.a[0]) * self.u[0] + (y - self.a[1]) * self.u[1]
-
     def to_spec(self, enabled=True, limit_ends=False, show_frame=True):
         return {"a": list(self.a), "b": list(self.b), "width": self.width,
                 "enabled": bool(enabled), "limitEnds": bool(limit_ends), "showFrame": bool(show_frame)}

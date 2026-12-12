@@ -16,7 +16,6 @@ OMF 2 files (a ZIP with Parquet arrays) are recognised and reported - they need 
 import contextlib
 import datetime
 import json
-import os
 import struct
 import uuid
 import zlib
@@ -25,11 +24,6 @@ import numpy as np
 
 MAGIC = b"\x84\x83\x82\x81"
 VERSION = b"OMF-v0.9.0"
-
-
-def is_omf2(path):
-    with open(path, "rb") as f:
-        return f.read(4) == b"PK\x03\x04"
 
 
 # ----------------------------------------------------------------- reading

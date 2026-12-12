@@ -29,10 +29,20 @@ def _num(s):
         return np.nan
 
 
+def _text_or_fail(path, what):
+    """Surpac also saves strings and DTMs in a binary form; those are reported, not misread as text."""
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    if b"\x00" in head or sum(c < 9 or 13 < c < 32 for c in head) > len(head) // 50:
+        raise ValueError(f"{os.path.basename(path)} is a binary Surpac {what}. Save it in Surpac as a text "
+                         f"file (file type .str / .dtm, text format) and open that.")
+
+
 def read_str(path):
     """-> dict(header, records (n,3) X/Y/Z with NaN for separators, strings=[...]).
 
     strings: list of dict(string, pts (m,3) X/Y/Z, desc [list of str per point], closed)."""
+    _text_or_fail(path, "string file")
     header, records, strings = "", [], []
     cur, cur_desc, cur_no = [], [], None
 
@@ -78,17 +88,23 @@ def read_str(path):
 def read_dtm(path):
     """Mesh from a Surpac DTM and the string file it names. Returns (Mesh, info)."""
     from .mesh import Mesh
+    _text_or_fail(path, "DTM")
     with open(path, "r", encoding="latin-1") as f:
         lines = f.read().splitlines()
-    head = lines[0].split(",")[0].strip()
-    spath = os.path.join(os.path.dirname(path), head)
-    if not os.path.exists(spath):
-        alt = os.path.splitext(path)[0] + ".str"
-        if os.path.exists(alt):
-            spath = alt
-        else:
-            raise FileNotFoundError(f"The DTM's string file isn't next to it: {head}")
-    tris, objects, in_tri = [], 0, False
+    if not lines:
+        raise ValueError(f"{os.path.basename(path)} is empty")
+    head = lines[0].split(",")[0].strip().strip('"')
+    d = os.path.dirname(path)
+    # the string file: as named (older files may hold a full path from another machine), by its bare name
+    # beside the DTM, or the DTM's own name with .str
+    for cand in (os.path.join(d, head), os.path.join(d, os.path.basename(head.replace("\\", "/"))),
+                 os.path.splitext(path)[0] + ".str", os.path.splitext(path)[0] + ".STR"):
+        if os.path.isfile(cand):
+            spath = cand
+            break
+    else:
+        raise FileNotFoundError(f"The DTM's string file isn't next to it: {head}")
+    tris, loose, objects, in_tri = [], [], 0, False
     for line in lines[1:]:
         u = line.strip().upper()
         if u.startswith("OBJECT"):
@@ -99,14 +115,15 @@ def read_dtm(path):
             continue
         if u.startswith("END"):
             break
-        if not in_tri:
-            continue
         parts = line.split(",")
         if len(parts) >= 4:
             try:
-                tris.append((int(parts[1]), int(parts[2]), int(parts[3])))
+                t = (int(parts[1]), int(parts[2]), int(parts[3]))
             except ValueError:
-                pass
+                continue
+            (tris if in_tri else loose).append(t)
+    if not tris and not objects:
+        tris = loose                    # older DTMs: triangle records with no OBJECT / TRISOLATION headings
     tri = np.array(tris, np.int64).reshape(-1, 3)
     rec = read_str(spath)["records"]
     if len(tri) == 0:
@@ -134,7 +151,7 @@ def read_dtm(path):
 def write_strings_gpkg(path, out_path, epsg):
     """Surpac strings -> GeoPackage layer 'strings' (LineStringZ; string, segment, closed, d1..dn,
     first point's descriptions). Returns (count, polylines)."""
-    from osgeo import ogr, osr
+    from osgeo import ogr
     from .q2thook import is_protected
     if is_protected(out_path):
         raise PermissionError(f"Ringfenced location, not writing: {out_path}")

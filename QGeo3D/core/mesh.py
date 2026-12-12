@@ -178,7 +178,77 @@ def read_ogr(path, layer_filter=None):
             if layer_filter and feat.GetFieldIndex("Layer") >= 0 and feat.GetField("Layer") not in layer_filter:
                 continue
             _collect_ogr(feat.GetGeometryRef(), tris, counters)
+    if path.lower().endswith(".dxf"):
+        more = _dxf_polygon_meshes(path, layer_filter)
+        tris.extend(more)
+        counters["polymesh"] = len(more)
     return _finish(tris, counters, os.path.splitext(os.path.basename(path))[0], path)
+
+
+def _dxf_polygon_meshes(path, layer_filter=None):
+    """Triangles of the POLYLINE polygon meshes (M x N grids of vertices, flag 16) in an ASCII DXF. Older
+    (R12-era) DXF files hold surfaces this way and GDAL leaves them out. Each grid cell is two triangles;
+    the M / N closed flags (1 / 32) join the last row / column back to the first."""
+    try:
+        with open(path, "r", encoding="latin-1") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    if not lines or lines[0].strip() not in ("0", "999"):
+        return []                                    # binary DXF: GDAL's reading stands
+    pairs = [(lines[i].strip(), lines[i + 1]) for i in range(0, len(lines) - 1, 2)]
+    out, i, n = [], 0, len(pairs)
+    while i < n:
+        code, val = pairs[i]
+        if not (code == "0" and val.strip() == "POLYLINE"):
+            i += 1
+            continue
+        flags = m = nn = 0
+        layer = ""
+        i += 1
+        while i < n and pairs[i][0] != "0":
+            c, v = pairs[i]
+            if c == "70":
+                flags = int(float(v))
+            elif c == "71":
+                m = int(float(v))
+            elif c == "72":
+                nn = int(float(v))
+            elif c == "8":
+                layer = v.strip()
+            i += 1
+        verts = []
+        while i < n and pairs[i][0] == "0" and pairs[i][1].strip() == "VERTEX":
+            i += 1
+            x = y = z = 0.0
+            vf = 0
+            while i < n and pairs[i][0] != "0":
+                c, v = pairs[i]
+                if c == "10":
+                    x = float(v)
+                elif c == "20":
+                    y = float(v)
+                elif c == "30":
+                    z = float(v)
+                elif c == "70":
+                    vf = int(float(v))
+                i += 1
+            if not vf & 16:                           # spline frame control points aren't mesh vertices
+                verts.append((x, y, z))
+        if not flags & 16 or flags & 64 or m < 2 or nn < 2 or len(verts) < m * nn:
+            continue
+        if layer_filter and layer not in layer_filter:
+            continue
+        g = verts[:m * nn]
+        rows = range(m if flags & 1 else m - 1)
+        cols = range(nn if flags & 32 else nn - 1)
+        for a in rows:
+            for b in cols:
+                a2, b2 = (a + 1) % m, (b + 1) % nn
+                p00, p01, p10, p11 = g[a * nn + b], g[a * nn + b2], g[a2 * nn + b], g[a2 * nn + b2]
+                out.append([p00, p10, p11])
+                out.append([p00, p11, p01])
+    return out
 
 
 def read_obj(path):
@@ -217,6 +287,31 @@ def read_file(path):
         from .surpac import read_dtm
         return read_dtm(path)[0]
     return read_ogr(path)
+
+
+def read_qgis_features(layer, dest_crs=None):
+    """One mesh per feature of a TIN / PolyhedralSurface / PolygonZ layer: [(fid, feature, mesh)]."""
+    from qgis.core import QgsCoordinateTransform, QgsProject
+
+    xform = None
+    if dest_crs is not None and layer.crs().isValid() and layer.crs() != dest_crs:
+        xform = QgsCoordinateTransform(layer.crs(), dest_crs, QgsProject.instance())
+    out = []
+    names = [f.name().lower() for f in layer.fields()]
+    nf = next((layer.fields()[i].name() for i, n in enumerate(names) if n in ("name", "wf_name", "label")), None)
+    for f in layer.getFeatures():
+        g = f.geometry()
+        if g.isNull():
+            continue
+        if xform:
+            g.transform(xform)
+        tris, counters = [], _new_counters()
+        _collect_ogr(ogr.CreateGeometryFromWkb(bytes(g.asWkb())), tris, counters)
+        if not tris:
+            continue
+        nm = str(f[nf]) if nf and f[nf] not in (None, "") else f"{layer.name()} {f.id()}"
+        out.append((f.id(), f, _finish(tris, counters, nm, layer.id())))
+    return out
 
 
 def read_qgis_layer(layer, dest_crs=None, selected_only=False):

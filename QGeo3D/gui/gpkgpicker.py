@@ -5,8 +5,7 @@ import glob
 import os
 
 from qgis.PyQt.QtCore import QSettings, Qt
-from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QLabel,
-                                 QLineEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QLineEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 from qgis.core import QgsProject
 
 from . import panelwidgets as P

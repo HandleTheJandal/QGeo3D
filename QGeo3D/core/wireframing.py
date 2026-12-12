@@ -99,8 +99,8 @@ def link_pair(a, b, closed, ia0=0, ib0=0):
 
 
 # ---------------------------------------------------------------------- caps
-def _plane_basis(ring):
-    n = newell_normal(ring)
+def _plane_basis(ring, normal=None):
+    n = newell_normal(ring) if normal is None else np.asarray(normal, float).copy()
     nn = np.linalg.norm(n)
     if nn == 0:
         raise ValueError("Degenerate (zero-area) outline - cannot cap")
@@ -120,13 +120,14 @@ def _same(p, q, eps=1e-9):
     return abs(p[0] - q[0]) <= eps and abs(p[1] - q[1]) <= eps
 
 
-def ear_clip(ring):
-    """Triangulate a simple polygon (3D ring, roughly planar). Returns list of local
-    index triples, wound the same way as the ring."""
+def ear_clip(ring, normal=None, strict=False):
+    """Triangulate a simple polygon (3D ring, roughly planar), seen along normal (default: its own). Returns
+    list of local index triples, wound the same way as the ring. strict: raise ValueError when the outline,
+    seen that way, crosses itself (instead of fanning the rest, which overlaps)."""
     n = len(ring)
     if n < 3:
         return []
-    u, v = _plane_basis(ring)
+    u, v = _plane_basis(ring, normal)
     c = ring.mean(axis=0)
     p2 = np.column_stack([(ring - c) @ u, (ring - c) @ v])
     ccw = _area2(p2) > 0
@@ -158,6 +159,8 @@ def ear_clip(ring):
             idx.pop(t)
             clipped = True
             break
+        if not clipped and strict:
+            raise ValueError("the outline crosses itself seen from this side")
         if not clipped:            # self-intersecting / numerically awkward: fan the rest
             for t in range(1, len(idx) - 1):
                 tris.append((idx[0], idx[t], idx[t + 1]))
@@ -255,75 +258,104 @@ def build_wireframe(strings, closed=True, cap=True, sort=True, name="wireframe")
         off += len(r)
     verts = np.vstack(verts)
 
-    for k in range(len(rings) - 1):
-        tris += link_pair(rings[k], rings[k + 1], closed, base[k], base[k + 1])
-
-    if closed and cap:
-        for k in (0, len(rings) - 1):
-            tris += [(base[k] + a, base[k] + b, base[k] + c) for a, b, c in ear_clip(rings[k])]
+    notes = []
+    tris = _link_and_cap(rings, closed, closed and cap, base, verts, notes)
 
     f = orient_consistently(tris)
     if closed and cap and signed_volume(verts, f) < 0:
         f = f[:, [0, 2, 1]]
     mesh = Mesh(verts, f, name=name)
+    mesh.build_notes = notes
     return mesh
 
 
+def _link_and_cap(rings, closed, cap, base, V, notes, labels=None, ties=None, chords=None):
+    """End caps first (each clean in itself), then the links, each kept clear of the caps and the links before
+    it - so the walls are chosen to fit the ends. Then up to two more passes: a link or cap still crossing is
+    chosen again with everything else in place. Notes say what still crosses at the end."""
+    from .crossings import crossing_pairs
+    lab = labels or [str(k + 1) for k in range(len(rings))]
+    nb_of = {0: 1, len(rings) - 1: len(rings) - 2}
+    ties = ties or {}
+    chords = chords or {}
+    caps = {}
+    if cap:
+        for k in (0, len(rings) - 1):
+            loc, _u, _s, _c = cap_best(rings[k], chords.get(k, ()), toward=rings[nb_of[k]].mean(axis=0))
+            caps[k] = [(base[k] + a, base[k] + b, base[k] + c) for a, b, c in loc]
+    links, tied = [], set()
+    for k in range(len(rings) - 1):
+        if ties.get(k):                                       # tie lines decide this link
+            t, note = link_tied(rings[k], rings[k + 1], ties[k], closed, base[k], base[k + 1])
+            if t is not None:
+                links.append(t)
+                tied.add(k)
+                continue
+            notes.append(f"strings {lab[k]} - {lab[k + 1]}: {note}")
+        done = [t for L in links for t in L] + [t for c in caps.values() for t in c]
+        t, _clean = link_best(rings[k], rings[k + 1], closed, base[k], base[k + 1], V, done)
+        links.append(t)
+
+    def parts():
+        out = [("link", k, links[k]) for k in range(len(links))] + [("cap", k, caps[k]) for k in caps]
+        return out
+
+    def crossing_parts():
+        ps = parts()
+        F, owner = [], []
+        for pi, (_kind, _k, tt) in enumerate(ps):
+            F += tt
+            owner += [pi] * len(tt)
+        if not F:
+            return set()
+        P = crossing_pairs(V, np.array(F, np.int64))
+        own = np.array(owner)
+        return {int(x) for x in own[P.ravel()]} if len(P) else set()
+
+    for _pass in range(2):
+        bad = crossing_parts()
+        if not bad:
+            break
+        ps = parts()
+        for pi in sorted(bad):
+            kind, k, _tt = ps[pi]
+            if kind == "link" and k in tied:                  # the user's ties stand
+                continue
+            rest = [t for qi, (_kd, _kk, tt) in enumerate(parts()) if qi != pi for t in tt]
+            if kind == "link":
+                t, _c = link_best(rings[k], rings[k + 1], closed, base[k], base[k + 1], V, rest)
+                links[k] = t
+            else:
+                loc, _u, _s, _c = cap_best(rings[k], chords.get(k, ()), V, rest, toward=rings[nb_of[k]].mean(axis=0))
+                caps[k] = [(base[k] + a, base[k] + b, base[k] + c) for a, b, c in loc]
+    ps = parts()
+    for pi in sorted(crossing_parts()):
+        kind, k, _tt = ps[pi]
+        if kind == "link":
+            notes.append(f"the link between strings {lab[k]} and {lab[k + 1]} has crossing triangles "
+                         + ("(as the tie lines make it - check them)" if k in tied else
+                            "(no clean way to join them was found - add a string between them, or tie lines)"))
+        else:
+            notes.append(f"the end at string {lab[k]} could not be closed without crossing triangles")
+    return [t for _kd, _k, tt in ps for t in tt]
+
+
+def _link_all(rings, closed, base, V, notes, labels=None, others=()):
+    """Link consecutive strings with the optimal, crossing-free tiling (each also kept clear of the links
+    before it). Links that can't be made clean are noted."""
+    tris = []
+    for k in range(len(rings) - 1):
+        t, clean = link_best(rings[k], rings[k + 1], closed, base[k], base[k + 1], V, tris + list(others))
+        if not clean:
+            la = labels[k] if labels else k + 1
+            lb = labels[k + 1] if labels else k + 2
+            notes.append(f"the link between strings {la} and {lb} has crossing triangles (no clean way to join "
+                         "them was found - add a string between them or tie lines)")
+        tris += t
+    return tris
+
+
 # ------------------------------------------------------------------- slicing
-def slice_mesh(mesh, point, normal, tol=1e-9):
-    """Intersect a mesh with a plane. Returns list of polylines (k,3); closed loops
-    are returned with first point repeated at the end."""
-    v, f = mesh.vertices, mesh.triangles
-    n = np.asarray(normal, float)
-    n = n / np.linalg.norm(n)
-    d = (v - np.asarray(point, float)) @ n
-    d[np.abs(d) < tol] = tol            # nudge vertices exactly on the plane
-    segs = []
-    for tri in f:
-        dd = d[tri]
-        pos = dd > 0
-        if pos.all() or (~pos).all():
-            continue
-        pts = []
-        for a, b in ((0, 1), (1, 2), (2, 0)):
-            if pos[a] != pos[b]:
-                t = dd[a] / (dd[a] - dd[b])
-                ia, ib = tri[a], tri[b]
-                pts.append(((min(ia, ib), max(ia, ib)), v[ia] + t * (v[ib] - v[ia])))
-        if len(pts) == 2:
-            segs.append(pts)
-    # chain segments by shared mesh edges
-    adj = {}
-    for s in segs:
-        (ka, pa), (kb, pb) = s
-        adj.setdefault(ka, []).append((kb, pa, pb))
-        adj.setdefault(kb, []).append((ka, pb, pa))
-    point_of = {}
-    for s in segs:
-        for k, p in s:
-            point_of[k] = p
-    used = set()
-    loops = []
-    for start in list(adj.keys()):
-        if start in used:
-            continue
-        chain = [start]
-        used.add(start)
-        cur = start
-        while True:
-            nxt = [k for k, _, _ in adj[cur] if k not in used]
-            if not nxt:
-                break
-            cur = nxt[0]
-            used.add(cur)
-            chain.append(cur)
-        pts = np.array([point_of[k] for k in chain])
-        if start in [k for k, _, _ in adj[chain[-1]]] and len(chain) > 2:
-            pts = np.vstack([pts, pts[:1]])
-        loops.append(pts)
-    return loops
-
-
 # ====================================================================== general solids
 # Several outlines per section (branching), outlines inside outlines (holes) and tie lines.
 
@@ -419,7 +451,7 @@ def link_with_ties(a, b, ties, ia0, ib0):
     """Link rings a, b (aligned) through tie point pairs [(ia, ib)]: each stretch between consecutive
     ties is linked on its own, so every tie becomes an edge of the wireframe."""
     if not ties:
-        return link_pair(a, b, True, ia0, ib0)
+        return None                                      # (caller links it the optimal way)
     n, m = len(a), len(b)
     ties = sorted(set(ties))
     tris = []
@@ -626,7 +658,7 @@ def build_solid(strings, ties=(), name="wireframe", cap=True, tie_tol=None):
             verts.extend(list(r))
         return base[k]
 
-    tris, linked = [], set()
+    tris, linked, notes = [], set(), []
     for s in range(len(secs) - 1):
         A, B = secs[s], secs[s + 1]
         if s in cuts:                                           # 1 -> 2 or 2 -> 1: branch
@@ -659,7 +691,13 @@ def build_solid(strings, ties=(), name="wireframe", cap=True, tie_tol=None):
                 if s1 == s and o1 == i and s2 == s + 1 and o2 == j:
                     tie_idx.append((int(np.argmin(np.linalg.norm(oa - p1, axis=1))),
                                     int(np.argmin(np.linalg.norm(ob - p2, axis=1)))))
-            tris += link_with_ties(oa, ob, tie_idx, a0, b0)
+            lt = link_with_ties(oa, ob, tie_idx, a0, b0)
+            if lt is None:
+                lt, clean = link_best(oa, ob, True, a0, b0, np.array(verts, float), tris)
+                if not clean:
+                    notes.append(f"outlines on sections {s + 1} and {s + 2} could not be linked without crossing "
+                                 "triangles - add tie lines or a string between them")
+            tris += lt
             used_h = set()
             for h in ha:
                 k = min((k for k in range(len(hb)) if k not in used_h),
@@ -669,7 +707,11 @@ def build_solid(strings, ties=(), name="wireframe", cap=True, tie_tol=None):
                 used_h.add(k)
                 if id(hb[k]) not in base:
                     hb[k] = align_rings(h, hb[k])
-                tris += link_pair(h, hb[k], True, add(h), add(hb[k]))
+                ha0, hb0 = add(h), add(hb[k])
+                lt, clean = link_best(h, hb[k], True, ha0, hb0, np.array(verts, float), tris)
+                if not clean:
+                    notes.append(f"holes on sections {s + 1} and {s + 2} could not be linked without crossing triangles")
+                tris += lt
                 linked |= {("h", id(h), +1), ("h", id(hb[k]), -1)}
             linked |= {(s, i, +1), (s + 1, j, -1)}
     if cap:
@@ -689,7 +731,9 @@ def build_solid(strings, ties=(), name="wireframe", cap=True, tie_tol=None):
     f = orient_consistently(tris)
     if signed_volume(V, f) < 0:
         f = f[:, [0, 2, 1]]
-    return Mesh(V, f, name=name)
+    mesh = Mesh(V, f, name=name)
+    mesh.build_notes = notes
+    return mesh
 
 
 # ================================================================ link strings one by one
@@ -754,8 +798,8 @@ def link_proportional(a, b, closed, ia0=0, ib0=0):
     return tris
 
 
-def link_chain(strings, closed_flags, cap=True, name="wireframe"):
-    """Link strings in the given order (each to the one before) by equal proportion.
+def link_chain(strings, closed_flags, cap=True, name="wireframe", tie_lines=(), labels=None):
+    """Link strings in the given order (each to the one before) with the optimal crossing-free tiling.
     strings: list of (n,3) arrays; closed_flags: bool per string (all must agree)."""
     if len(strings) < 2:
         raise ValueError("Pick at least two strings")
@@ -778,12 +822,9 @@ def link_chain(strings, closed_flags, cap=True, name="wireframe"):
         verts.append(p)
         off += len(p)
     V = np.vstack(verts)
-    tris = []
-    for k in range(len(ss) - 1):
-        tris += link_proportional(ss[k], ss[k + 1], closed, base[k], base[k + 1])
-    if closed and cap:
-        for k in (0, len(ss) - 1):
-            tris += [(base[k] + a, base[k] + b, base[k] + c) for a, b, c in ear_clip(ss[k])]
+    notes = []
+    ties, chords, tnotes = match_ties(ss, tie_lines, labels=labels) if len(tie_lines) else ({}, {}, [])
+    tris = _link_and_cap(ss, closed, closed and cap, base, V, notes, labels=labels, ties=ties, chords=chords)
     # merge coincident corners (a string picked twice, strings sharing points)
     key, idx, newV = {}, [], []
     for p in V:
@@ -799,10 +840,13 @@ def link_chain(strings, closed_flags, cap=True, name="wireframe"):
     V2 = np.array(newV, float)
     if closed and cap and signed_volume(V2, f) < 0:
         f = f[:, [0, 2, 1]]
-    return Mesh(V2, f, name=name)
+    mesh = Mesh(V2, f, name=name)
+    mesh.build_notes = notes            # warnings: what could not be made clean
+    mesh.build_info = tnotes            # how the tie lines were read
+    return mesh
 
 
-def cap_with_chords(ring, chords):
+def cap_with_chords(ring, chords, normal=None, strict=False):
     """Triangulate a closed outline so that each chord (i, j) - a tie line across the outline between two
     of its vertices - is an edge: the outline is split along the chords and each piece ear-clipped.
     Returns (triangles as local index triples, chords used, chords skipped)."""
@@ -827,6 +871,300 @@ def cap_with_chords(ring, chords):
         if len(pc) == 3:
             loc = [(0, 1, 2)]
         else:
-            loc = ear_clip(ring[pc])
+            loc = ear_clip(ring[pc], normal, strict)
         tris += [(pc[a], pc[b], pc[c]) for a, b, c in loc]
     return tris, used, skipped
+
+
+# ================================================================ optimal linking (no crossings)
+# The tiling between two strings is chosen as a whole, not triangle by triangle: of all the ways to walk both
+# strings together (every start point, both directions), the one with the least triangle area (Fuchs, Kedem &
+# Uselton's optimal tiling, found by dynamic programming). The cheapest few are then checked for triangles
+# crossing each other or the wireframe built so far, and the cheapest clean one is kept.
+
+def _tri_area(P, Q, R):
+    return 0.5 * np.linalg.norm(np.cross(Q - P, R - P), axis=-1)
+
+
+def _tile_dp(a, b, closed):
+    """Minimum-area tiling of a (n,3) and b (m,3), both walked from index 0 (rings wrap back to 0).
+    Returns (cost, [(kind, i, j)]) where kind 'a' adds triangle (a_i, a_i+1, b_j), 'b' adds (a_i, b_j+1, b_j)."""
+    A = np.vstack([a, a[:1]]) if closed else a
+    B = np.vstack([b, b[:1]]) if closed else b
+    n, m = len(A), len(B)
+    # cost of stepping along a at column j: triangle (A[i-1], A[i], B[j]); along b at row i: (A[i], B[j-1], B[j])
+    ca = _tri_area(A[:-1, None, :], A[1:, None, :], B[None, :, :])          # (n-1, m)
+    cb = _tri_area(A[:, None, :], B[None, :-1, :], B[None, 1:, :])          # (n, m-1)
+    C = np.empty((n, m))
+    C[0, 0] = 0.0
+    C[0, 1:] = np.cumsum(cb[0])
+    for i in range(1, n):
+        top = C[i - 1] + ca[i - 1]                       # come down from the row above
+        S = np.concatenate([[0.0], np.cumsum(cb[i])])
+        C[i] = S + np.minimum.accumulate(top - S)
+    # trace back
+    i, j, steps = n - 1, m - 1, []
+    while i > 0 or j > 0:
+        if i > 0 and (j == 0 or abs(C[i, j] - (C[i - 1, j] + ca[i - 1, j])) <= 1e-9 * max(1.0, C[i, j])):
+            steps.append(("a", i - 1, j))
+            i -= 1
+        else:
+            steps.append(("b", i, j - 1))
+            j -= 1
+    steps.reverse()
+    return float(C[-1, -1]), steps
+
+
+def _steps_to_tris(steps, ia, ib, n, m, closed):
+    """Triangles in global indices; ia / ib map local walk positions to global vertex numbers."""
+    out = []
+    for kind, i, j in steps:
+        if kind == "a":
+            t = (ia[i % n if closed else i], ia[(i + 1) % n if closed else i + 1], ib[j % m if closed else j])
+        else:
+            t = (ia[i % n if closed else i], ib[(j + 1) % m if closed else j + 1], ib[j % m if closed else j])
+        if len(set(t)) == 3:
+            out.append(t)
+    return out
+
+
+def tilings(a, b, closed, ia0=0, ib0=0, limit=None):
+    """Candidate tilings between strings a and b, cheapest first: [(area, triangles)]. For rings every start
+    point of b and both directions are tried; for open strings both directions. Two measures of 'cheapest':
+    the real triangle area, then the area with both strings centred and scaled onto each other (matches
+    shapes rather than positions - for strings offset or of different size)."""
+    cands = _tilings(a, b, closed, ia0, ib0)
+    na, nb = _normalised(a), _normalised(b)
+    seen = {tuple(sorted(t)) for _c, t in cands}
+    for _c, t in _tilings(na, nb, closed, ia0, ib0):
+        k = tuple(sorted(t))
+        if k not in seen:
+            seen.add(k)
+            cands.append((_area_of(a, b, ia0, ib0, t), t))
+    cands.sort(key=lambda x: x[0])
+    return cands[:limit] if limit else cands
+
+
+def _area_of(a, b, ia0, ib0, tris):
+    P = np.vstack([a, b])
+    off = {**{ia0 + k: k for k in range(len(a))}, **{ib0 + k: len(a) + k for k in range(len(b))}}
+    T = np.array([[off[i] for i in t] for t in tris])
+    return float(_tri_area(P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]).sum()) if len(T) else 0.0
+
+
+def _tilings(a, b, closed, ia0, ib0):
+    n, m = len(a), len(b)
+    ia = [ia0 + k for k in range(n)]
+    cands = []
+    for rev in (False, True):
+        order = list(range(m))[::-1] if rev else list(range(m))
+        starts = range(m) if closed else [0]
+        for s in starts:
+            idx = order[s:] + order[:s] if closed else order
+            bb = b[idx]
+            cost, steps = _tile_dp(a, bb, closed)
+            ib = [ib0 + k for k in idx]
+            cands.append((cost, _steps_to_tris(steps, ia, ib, n, m, closed)))
+    return cands
+
+
+def link_best(a, b, closed, ia0, ib0, V, others=(), tries=None):
+    """The cheapest tiling between a and b whose triangles cross neither each other nor the triangles in
+    'others' (the wireframe so far). V: all vertices (global indices). Returns (triangles, clean)."""
+    from .crossings import crossing_pairs
+    cands = tilings(a, b, closed, ia0, ib0)
+    others = [tuple(t) for t in others]
+    if others:                                   # only what is near this link can cross it
+        lo, hi = np.minimum(a.min(axis=0), b.min(axis=0)), np.maximum(a.max(axis=0), b.max(axis=0))
+        pad = 1e-6 * float((hi - lo).max() or 1.0)
+        O = np.asarray(V, float)[np.array(others, np.int64)]
+        near = np.all((O.max(axis=1) >= lo - pad) & (O.min(axis=1) <= hi + pad), axis=1)
+        others = [t for t, k in zip(others, near) if k]
+    for cost, tris in (cands[:tries] if tries else cands):
+        if not tris:
+            continue
+        F = np.array(tris + others, np.int64)
+        P = crossing_pairs(V, F)
+        if not len(P) or not (P < len(tris)).any():      # nothing crossing that involves the new link
+            return tris, True
+    return (cands[0][1] if cands else []), False
+
+
+def cap_normals(ring, toward=None):
+    """Directions to look at an outline from when capping it: its own (Newell) normal, its best-fit plane's
+    normal and, when given, the direction the wireframe runs away from it (toward: a point on the walls)."""
+    out = [newell_normal(ring)]
+    c = ring.mean(axis=0)
+    _u, _s, vt = np.linalg.svd(ring - c)
+    out.append(vt[2])
+    if toward is not None:
+        out.append(np.asarray(toward, float) - c)
+    res = []
+    for nrm in out:
+        L = np.linalg.norm(nrm)
+        if L > 0 and not any(abs(np.dot(nrm / L, r)) > 0.9999 for r in res):
+            res.append(nrm / L)
+    return res
+
+
+def cap_best(ring, chords=(), V=None, T=None, toward=None):
+    """A cap for a closed outline (local index triples) whose triangles cross neither each other nor the
+    triangles T (vertices V, global; the cap's corners must be found in V within 1 mm - its ring points are
+    matched to V). Tries several viewing directions. Returns (triangles, chords used, chords skipped, clean)."""
+    from .crossings import crossing_pairs
+    gid = None
+    if V is not None and T is not None and len(T):
+        V = np.asarray(V, float)
+        gid = []
+        for p in ring:
+            d = np.linalg.norm(V - p, axis=1)
+            k = int(np.argmin(d))
+            gid.append(k if d[k] <= 1e-3 else None)
+    first = None
+    for nrm in cap_normals(ring, toward):
+        try:
+            tri, used, skipped = cap_with_chords(ring, list(chords), nrm, strict=True)
+        except ValueError:
+            continue
+        if first is None:
+            first = (tri, used, skipped)
+        if gid is None or any(g is None for g in gid):
+            P = crossing_pairs(ring, np.array(tri))
+        else:
+            G = [(gid[a], gid[b], gid[c]) for a, b, c in tri]
+            P = crossing_pairs(V, np.array(G + [tuple(t) for t in np.asarray(T).tolist()]))
+            P = P[(P < len(G)).any(axis=1)] if len(P) else P
+        if not len(P):
+            return tri, used, skipped, True
+    if first is None:
+        tri, used, skipped = cap_with_chords(ring, list(chords))
+        return tri, used, skipped, False
+    return first[0], first[1], first[2], False
+
+
+# ================================================================ tie lines (guide lines)
+# A tie line is an open string whose points sit on outline vertices: each step from a vertex of one outline to a
+# vertex of the next outline in the chain says "these two points face each other" and becomes an edge of the
+# wireframe; a step between two vertices of the same end outline is a chord that guides its cap. A tie line can
+# be 2 points or run through every section (and back).
+
+def match_ties(rings, polylines, tol=1e-3, labels=None):
+    """(ties, chords, notes): ties[k] = [(i on ring k, j on ring k+1)], chords[k] = [(i, j) on ring k]."""
+    def _lab(k):
+        return labels[k] if labels else k + 1
+    ties = {k: [] for k in range(len(rings) - 1)}
+    chords = {k: [] for k in range(len(rings))}
+    notes = []
+    for no, pl in enumerate(polylines):
+        P = np.asarray(pl, float).reshape(-1, 3)
+        hit = []
+        for p in P:
+            best = None
+            for k, r in enumerate(rings):
+                d = np.linalg.norm(r - p, axis=1)
+                i = int(np.argmin(d))
+                if d[i] <= tol and (best is None or d[i] < best[0]):
+                    best = (d[i], k, i)
+            hit.append(best[1:] if best else None)
+        if sum(h is not None for h in hit) < 2:
+            continue                                     # not a tie line of these outlines
+        for h0, h1 in zip(hit[:-1], hit[1:]):
+            if h0 is None or h1 is None:
+                continue
+            (k0, i0), (k1, i1) = h0, h1
+            if k0 == k1:
+                if i0 != i1:
+                    chords[k0].append((i0, i1))
+                continue
+            path = [(k0, i0)]
+            if abs(k0 - k1) > 1:                         # steps past outlines in between: through their nearest
+                A, B = rings[k0][i0], rings[k1][i1]      # point to the tie line
+                sgn = 1 if k1 > k0 else -1
+                for kk in range(k0 + sgn, k1, sgn):
+                    r = rings[kk]
+                    ab = B - A
+                    t = np.clip((r - A) @ ab / (ab @ ab or 1e-300), 0, 1)
+                    dd = np.linalg.norm(A + t[:, None] * ab - r, axis=1)
+                    ii = int(np.argmin(dd))
+                    path.append((kk, ii))
+                    notes.append(f"a tie line passes string {_lab(kk)} away from its points - tied to its nearest "
+                                 f"point there ({dd[ii]:.1f} m off the line)")
+            path.append((k1, i1))
+            for (ka, ia), (kb, ib) in zip(path[:-1], path[1:]):
+                ties[min(ka, kb)].append((ia, ib) if ka < kb else (ib, ia))
+        off = [t for t, h in enumerate(hit) if h is None]
+        if off and len(off) < len(hit):
+            notes.append(f"a tie line has {len(off)} point(s) that are not on an outline vertex (snap to Nodes) - "
+                         "those steps are not used")
+    for k in ties:
+        ties[k] = sorted(set(ties[k]))
+    return ties, chords, notes
+
+
+def _tie_direction(ties, n, m):
+    """+1 / -1: the way round b that follows a's order through the ties; None when the ties cross each other."""
+    if len(ties) < 2:
+        return None
+    for d in (1, -1):
+        tot_a = tot_b = 0
+        for k in range(len(ties)):
+            i0, j0 = ties[k]
+            i1, j1 = ties[(k + 1) % len(ties)]
+            tot_a += (i1 - i0) % n
+            tot_b += (d * (j1 - j0)) % m
+        if tot_a == n and tot_b == m:
+            return d
+    return 0
+
+
+def link_tied(a, b, ties, closed, ia0, ib0):
+    """Triangles between rings a and b with every tie (i, j) an edge; the stretch between two ties gets the
+    least-area tiling. Returns (triangles, note or None). Open strings: ties split them the same way."""
+    n, m = len(a), len(b)
+    ties = sorted(set(ties))
+    if closed:
+        ties = sorted(ties, key=lambda t: (t[0], t[1]))
+        d = _tie_direction(ties, n, m) if len(ties) > 1 else None
+        if d == 0:
+            return None, "tie lines cross each other between these outlines - the ties were not used"
+        dirs = [d] if d else [1, -1]
+        best = None
+        for d in dirs:
+            tris = []
+            segs = ties if len(ties) > 1 else ties * 2
+            for k in range(len(ties) if len(ties) > 1 else 1):
+                i0, j0 = segs[k]
+                i1, j1 = segs[(k + 1) % len(segs)] if len(ties) > 1 else segs[1]
+                la = (i1 - i0) % n or (n if len(ties) == 1 else 0)
+                lb = (d * (j1 - j0)) % m or (m if len(ties) == 1 else 0)
+                sa = [(i0 + t) % n for t in range(la + 1)]
+                sb = [(j0 + d * t) % m for t in range(lb + 1)]
+                tris += _tile_open(a, b, sa, sb, ia0, ib0)
+            area = _area_of(a, b, ia0, ib0, tris)
+            if best is None or area < best[0]:
+                best = (area, tris)
+        return best[1], None
+    # open strings: ends tie to ends, plus the given ties (in order along both)
+    pts = sorted(set([(0, 0), (n - 1, m - 1)] + ties))
+    if any(pts[k + 1][1] < pts[k][1] for k in range(len(pts) - 1)):
+        return None, "tie lines cross each other between these strings - the ties were not used"
+    tris = []
+    for (i0, j0), (i1, j1) in zip(pts[:-1], pts[1:]):
+        tris += _tile_open(a, b, list(range(i0, i1 + 1)), list(range(j0, j1 + 1)), ia0, ib0)
+    return tris, None
+
+
+def _tile_open(a, b, sa, sb, ia0, ib0):
+    """Least-area tiling between index paths sa (into a) and sb (into b), walked end to end."""
+    if len(sa) == 1 and len(sb) == 1:
+        return []
+    _c, steps = _tile_dp(a[sa], b[sb], False)
+    out = []
+    for kind, i, j in steps:
+        if kind == "a":
+            t = (ia0 + sa[i], ia0 + sa[i + 1], ib0 + sb[j])
+        else:
+            t = (ia0 + sa[i], ib0 + sb[j + 1], ib0 + sb[j])
+        if len(set(t)) == 3:
+            out.append(t)
+    return out

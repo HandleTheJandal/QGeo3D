@@ -5,6 +5,7 @@ Adapted from micromine-mcp/micromine/mm_dat.py. Character fields in files whose 
 is BOCU-1 store each ASCII byte >= 0x30 shifted up by 0x50; plain cp1252 otherwise.
 """
 
+import re
 import os
 import sqlite3
 import struct
@@ -32,12 +33,11 @@ def read_dat(path):
     with open(path, "rb") as f:
         b = f.read()
     bocu = b"BOCU-1" in b[:2048]
-    i = b.find(b"VARIABLES")
-    if i < 0:
+    m = re.search(rb"(\d+)[ \t]*VARIABLES\r?\n", b[:1 << 20])   # the field count, after the header
+    if m is None:                                                     # (padded with nulls or spaces)
         raise ValueError(f"Not a Micromine extended .DAT file: {path}")
-    st = b.rfind(b"\x00", 0, i) + 1
-    nf = int(b[st:i].strip())
-    p = i + 11
+    nf = int(m.group(1))
+    p = m.end()
     fields = []
     for _ in range(nf):
         e = b.index(b"\r\n", p)
@@ -89,8 +89,12 @@ def read_dhdb(path):
         cp = os.path.join(tmp, "db.dhdb")
         shutil.copy2(path, cp)
         con = sqlite3.connect(cp)
+
         def q(sql):
-            cur = con.execute(sql)
+            try:
+                cur = con.execute(sql)
+            except sqlite3.OperationalError:         # a table older databases don't have
+                return []
             names = [d[0] for d in cur.description]
             return [dict(zip(names, r)) for r in cur.fetchall()]
         collar = q("select * from CollarFiles")
@@ -101,19 +105,49 @@ def read_dhdb(path):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     def res(f):
-        return f if os.path.isabs(f) else os.path.join(folder, f)
+        if not f:
+            return f
+        p = f if os.path.isabs(f) else os.path.join(folder, f)
+        if not os.path.exists(p):           # a database moved from another machine or folder: the file beside it
+            alt = os.path.join(folder, os.path.basename(f.replace("\\", "/")))
+            if os.path.exists(alt):
+                return alt
+        return p
+
+    def g(row, *names):
+        """A column by any of its names, ignoring case, spaces and a trailing number (older databases
+        name some columns differently, e.g. 'Hole ID Field' for 'Hole ID Field1')."""
+        def k(x):
+            return re.sub(r"[\s_]+|\d+$", "", str(x)).lower()
+        by = {}
+        for c, v in row.items():                 # 'Hole ID Field1' beats an empty 'Hole ID Field2'
+            if k(c) not in by or by[k(c)] in (None, "") and v not in (None, ""):
+                by[k(c)] = v
+        for n in names:
+            if n in row:
+                return row[n]
+            if k(n) in by:
+                return by[k(n)]
+        return None
+    if not collar:
+        raise ValueError(f"{os.path.basename(path)} names no collar file (no CollarFiles table, or it is empty) - "
+                         "it may be from a Micromine version QGeo 3D can't read")
     c = collar[0]
     out = {
-        "collar": {"file": res(c["File Name"]), "id": c["Hole ID Field1"], "east": c["East Field"],
-                   "north": c["North Field"], "rl": c["RL Field"], "depth": c["Total Depth Field"],
-                   "azimuth": c["Azimuth Field"], "dip": c["Dip Field"]},
+        "collar": {"file": res(g(c, "File Name")), "id": g(c, "Hole ID Field1", "Hole Field"),
+                   "east": g(c, "East Field", "Easting Field", "X Field"),
+                   "north": g(c, "North Field", "Northing Field", "Y Field"),
+                   "rl": g(c, "RL Field", "Elevation Field", "Z Field"),
+                   "depth": g(c, "Total Depth Field", "Depth Field"),
+                   "azimuth": g(c, "Azimuth Field"), "dip": g(c, "Dip Field")},
         "survey": None,
-        "intervals": [{"file": res(r["File Name"]), "id": r["Hole ID Field1"], "from": r["From Field"],
-                       "to": r["To Field"]} for r in intervals],
+        "intervals": [{"file": res(g(r, "File Name")), "id": g(r, "Hole ID Field1", "Hole Field"),
+                       "from": g(r, "From Field"), "to": g(r, "To Field")} for r in intervals],
         "gen": gen[0] if gen else {},
     }
     if survey:
         s = survey[0]
-        out["survey"] = {"file": res(s["File Name"]), "id": s["Hole ID Field1"], "depth": s["Survey Depth Field"],
-                         "azimuth": s["Azimuth Field"], "dip": s["Dip Field"]}
+        out["survey"] = {"file": res(g(s, "File Name")), "id": g(s, "Hole ID Field1", "Hole Field"),
+                         "depth": g(s, "Survey Depth Field", "Depth Field"),
+                         "azimuth": g(s, "Azimuth Field"), "dip": g(s, "Dip Field")}
     return out

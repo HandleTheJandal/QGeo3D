@@ -3,7 +3,7 @@
 
 import contextlib
 import numpy as np
-from qgis.core import Qgis, QgsCoordinateTransform, QgsProject, QgsWkbTypes
+from qgis.core import Qgis, QgsCoordinateTransform, QgsProject
 
 from .crs import transform_xyz
 from .tables import guess

@@ -87,10 +87,9 @@ def list_tridb(path):
 def _counts(head, con, wid):
     """Point and triangle counts from the chunk headers (reads only small pieces of the blob)."""
     try:
-        gl = struct.unpack_from("<i", head, 8)[0]
-        o = 24 + gl
+        o = 8                                   # chunks (u64 length, u64 tag, data) follow the 8-byte header
         cnt = {}
-        for _ in range(8):
+        for _ in range(10):
             piece = con.execute("select substr(Geometry, ?, 16) from Geometry where ID=?", (o + 1, wid)).fetchone()[0]
             if not piece or len(piece) < 16:
                 break
@@ -103,9 +102,11 @@ def _counts(head, con, wid):
 
 
 def parse_geometry(blob):
+    """(xyz, triangles) from a wireframe's Geometry blob: an 8-byte header, then chunks of (u64 length,
+    u64 tag, data) - 1/2/3 the x/y/z columns (f8), 4 the triangles (3 x i4). Some files have an extra
+    chunk ahead of the coordinates, some don't; every chunk is read and the coordinate tags picked out."""
     b = memoryview(blob)
-    gl = struct.unpack_from("<i", b, 8)[0]
-    o = 24 + gl
+    o = 8
     ch = {}
     while o + 16 <= len(b):
         ln, tag = struct.unpack_from("<QQ", b, o)
@@ -133,19 +134,28 @@ def read_tridb(path, which=None):
         keys = which if isinstance(which, (list, tuple, set)) else [which]
         keys = {str(k).lower() for k in keys}
         items = [w for w in items if w["name"].lower() in keys or str(w["id"]) in keys]
-    out = []
+    out, skipped = [], []
     with _tridb(path) as con:
         for w in items:
             r = con.execute("select Geometry from Geometry where ID=?", (w["id"],)).fetchone()
             if not r or r[0] is None:
                 continue
-            v, t = parse_geometry(r[0])
+            try:
+                v, t = parse_geometry(r[0])
+            except ValueError as e:                  # one unreadable wireframe doesn't stop the others
+                skipped.append(f"{w['name']} ({e})")
+                continue
             bad = (t < 0).any(axis=1) | (t >= len(v)).any(axis=1)
             m = Mesh(v.copy(), t[~bad], w["name"], f"{path}|{w['name']}")
             if bad.any():
                 m.warnings.append(f"{int(bad.sum())} triangle(s) referenced missing points and were dropped")
             m.color = w["colour"]
             out.append((m, w))
+    if skipped and not out:
+        raise ValueError("no wireframe could be read: " + "; ".join(skipped[:3]))
+    if skipped:
+        out[0][0].warnings.append(f"{len(skipped)} wireframe(s) could not be read: " + "; ".join(skipped[:3])
+                                  + (" ..." if len(skipped) > 3 else ""))
     return out
 
 

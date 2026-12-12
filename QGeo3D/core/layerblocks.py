@@ -29,7 +29,14 @@ def layer_table(layer, selected_only=False):
     numeric = [f.isNumeric() for f in fl]
     fields = [(n, "R" if isnum else "C", 8, 0) for n, isnum in zip(names, numeric)] + [(g, "R", 8, 0) for g in GEOM]
     rows = []
-    feats = layer.getSelectedFeatures() if selected_only else layer.getFeatures()
+    src = layer
+    if not selected_only and layer.subsetString():
+        # the layer is filtered in QGIS (Blocks ▸ Apply to QGIS layer does that): the model is every block of
+        # the table, so read an unfiltered copy - filters are the 3D view's own
+        c = layer.clone()
+        if c is not None and c.setSubsetString(""):
+            src = c
+    feats = layer.getSelectedFeatures() if selected_only else src.getFeatures()
     for ft in feats:
         attrs = ft.attributes()
         r = {}
@@ -120,19 +127,3 @@ def point_layers(path):
             out.append((L.GetName(), L.GetFeatureCount(), ogr.GT_HasZ(L.GetGeomType()) != 0))
     return out
 
-
-@gdal_soft
-def face_layers(path):
-    """Names of the layers that can be wireframes (polygons, TINs, polyhedral surfaces)."""
-    from osgeo import ogr
-    ds = ogr.Open(path)
-    out = []
-    if ds is None:
-        return out
-    for i in range(ds.GetLayerCount()):
-        L = ds.GetLayerByIndex(i)
-        gt = ogr.GT_Flatten(L.GetGeomType())
-        if gt in (ogr.wkbPolygon, ogr.wkbMultiPolygon, ogr.wkbTIN, ogr.wkbPolyhedralSurface, ogr.wkbTriangle,
-                  ogr.wkbUnknown):
-            out.append(L.GetName())
-    return out

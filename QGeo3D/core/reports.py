@@ -78,7 +78,7 @@ def grade_tonnage(bm, idx, grade_field, cutoffs, by_category=True):
     at or above each cut-off. Categories from the model's category field (with names), plus 'All'."""
     idx = np.asarray(idx, np.int64)
     t, how = bm.block_tonnes(idx)
-    vol = np.prod(bm.size[idx], axis=1)
+    vol = bm.block_volume_m3(idx)
     g = np.asarray(bm.data[grade_field], float)[idx] if grade_field else np.zeros(len(idx))
     info = FN.grade_info(grade_field) if grade_field else None
     cats = [("All", np.ones(len(idx), bool))]

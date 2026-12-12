@@ -7,12 +7,11 @@ drillhole intervals and strings can be picked within a pixel tolerance), restric
 active section. Surfaces (DEM, polygons, wireframes) come from the JS raycast hit.
 """
 
-import html
 import math
 
 import numpy as np
 from qgis.core import (Qgis, QgsCoordinateTransform, QgsGeometry, QgsPointXY, QgsProject, QgsRasterLayer,
-                       QgsRectangle, QgsVectorLayer, QgsWkbTypes)
+                       QgsVectorLayer)
 
 
 class SceneXf:
@@ -70,13 +69,14 @@ def layer_segments(layer, dest_crs):
 
 
 def clip_to_section(A, B, sec):
-    """Clip segments (map coords) to the section slab. Returns (A', B', keep mask)."""
-    if not sec or not sec.get("enabled", True):
+    """Clip segments (map coords) to the section slab and / or the horizontal level slab
+    (sec["level"] = {rl, width, enabled}). Returns (A', B', keep mask)."""
+    sec = sec or {}
+    vert = "a" in sec and sec.get("enabled", True)
+    lv = sec.get("level")
+    lv = lv if lv and lv.get("enabled", True) else None
+    if not vert and not lv:
         return A, B, np.ones(len(A), bool)
-    a, b = np.array(sec["a"], float), np.array(sec["b"], float)
-    u = (b - a) / np.linalg.norm(b - a)
-    n = np.array([-u[1], u[0]])
-    h = sec["width"] / 2.0
     t0, t1 = np.zeros(len(A)), np.ones(len(A))
 
     def clip(s0, s1, lo, hi):
@@ -90,10 +90,18 @@ def clip_to_section(A, B, sec):
         t0 = np.maximum(t0, tmin)
         t1 = np.minimum(t1, tmax)
 
-    clip((A[:, :2] - a) @ n, (B[:, :2] - a) @ n, -h, h)
-    if sec.get("limitEnds"):
-        L = np.linalg.norm(b - a)
-        clip((A[:, :2] - a) @ u, (B[:, :2] - a) @ u, 0.0, L)
+    if vert:
+        a, b = np.array(sec["a"], float), np.array(sec["b"], float)
+        u = (b - a) / np.linalg.norm(b - a)
+        n = np.array([-u[1], u[0]])
+        h = sec["width"] / 2.0
+        clip((A[:, :2] - a) @ n, (B[:, :2] - a) @ n, -h, h)
+        if sec.get("limitEnds"):
+            L = np.linalg.norm(b - a)
+            clip((A[:, :2] - a) @ u, (B[:, :2] - a) @ u, 0.0, L)
+    if lv:
+        rl, h = float(lv["rl"]), float(lv["width"]) / 2.0
+        clip(A[:, 2], B[:, 2], rl - h, rl + h)
     keep = t0 <= t1
     D = B - A
     return A + D * t0[:, None], A + D * t1[:, None], keep
@@ -185,6 +193,26 @@ def _surface_result(hit, xf, dest_crs, ev):
     rows = []
     title = hit.get("name") or "Surface"
     lyr = QgsProject.instance().mapLayer(hit["qgisLayerId"]) if hit.get("qgisLayerId") else None
+    if isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == Qgis.GeometryType.Line:
+        # a pipe / line layer drawn in 3D: the segment nearest the hit in 3D (vertical holes overlap in plan)
+        title = lyr.name()
+        fids, A, B = layer_segments(lyr, dest_crs)
+        if len(fids):
+            P = np.array(pm, float)
+            AB = B - A
+            L2 = np.einsum("ij,ij->i", AB, AB)
+            t = np.clip(np.einsum("ij,ij->i", P - A, AB) / np.where(L2 > 0, L2, 1.0), 0.0, 1.0)
+            dist = np.linalg.norm(A + AB * t[:, None] - P, axis=1)
+            j = int(np.argmin(dist))
+            fid = int(fids[j])
+            f = lyr.getFeature(fid)
+            rows = [(fld.name(), f[fld.name()]) for fld in lyr.fields()]
+            g = f.geometry()
+            if lyr.crs() != dest_crs:
+                g = QgsGeometry(g)
+                g.transform(QgsCoordinateTransform(lyr.crs(), dest_crs, QgsProject.instance()))
+            hl = [[v.x(), v.y(), v.z() if v.is3D() and not math.isnan(v.z()) else 0.0] for v in g.vertices()]
+            return {"title": title, "rows": rows, "point": pm, "highlight": hl, "layer_id": lyr.id(), "fid": fid}
     if isinstance(lyr, QgsVectorLayer):
         title = lyr.name()
         tol = max(0.5, float(ev["k"]) * 6 * (1.0 if ev.get("ortho") else max(hit["t"], 1e-6)) / xf.zs)
@@ -212,18 +240,3 @@ def _surface_result(hit, xf, dest_crs, ev):
         rows.append((kk, vv))
     return {"title": title, "rows": rows, "point": pm, "highlight": None}
 
-
-def to_html(res):
-    if res is None:
-        return "<b>Nothing here</b><div class='q2t4-q-note'>No object within the section under the cursor.</div>"
-    p = res["point"]
-    out = [f"<div class='q2t4-q-title'>{html.escape(str(res['title']))}</div>",
-           f"<div class='q2t4-q-xyz'>E {p[0]:,.2f} &nbsp; N {p[1]:,.2f} &nbsp; RL {p[2]:,.2f}</div><table>"]
-    for k, v in res["rows"]:
-        if v is None or (hasattr(v, "isNull") and v.isNull()) or v == "" or str(k).startswith("q2t4_") or k == "fid":
-            continue
-        if isinstance(v, float):
-            v = f"{v:.2f}" if abs(v) >= 1e5 else (f"{v:.4f}".rstrip("0").rstrip(".") or "0")
-        out.append(f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>")
-    out.append("</table>")
-    return "".join(out)

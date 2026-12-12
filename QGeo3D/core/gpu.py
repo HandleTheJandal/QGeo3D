@@ -90,8 +90,27 @@ def adapters():
     return out
 
 
+def _winpath(path, short):
+    """The long (C:\\Program Files\\QGIS 4.4.0) or short 8.3 (C:\\PROGRA~1\\QGIS44~1.0) form of a path."""
+    path = os.path.normpath(path)
+    if sys.platform != "win32":
+        return path
+    try:
+        import ctypes
+        fn = ctypes.windll.kernel32.GetShortPathNameW if short else ctypes.windll.kernel32.GetLongPathNameW
+        buf = ctypes.create_unicode_buffer(1024)
+        n = fn(path, buf, 1024)
+        return os.path.normpath(buf.value) if 0 < n < 1024 else path
+    except Exception:                                   # nosec B110 - keep the path as given
+        return path
+
+
+def _long(path):
+    return _winpath(path, False)
+
+
 def _programs():
-    """QGIS and the Qt web-view process that does the 3D drawing."""
+    """QGIS, the Qt web-view process and QGIS's pythonw (the 3D view's own process), as full long paths."""
     from qgis.PyQt.QtCore import QCoreApplication, QLibraryInfo
     exe = os.path.normpath(QCoreApplication.applicationFilePath())
     progs = [exe]
@@ -110,7 +129,21 @@ def _programs():
         if os.path.isfile(c):
             progs.append(os.path.normpath(c))
             break
-    return progs
+    # Qgis2threejs 3.x draws the 3D view in its own process, `pythonw -m Qgis2threejs.gui.webview.app`, and
+    # Qt WebEngine does its GPU work inside that process - so it is pythonw.exe that needs the preference.
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.isfile(pyw):
+        progs.append(pyw)
+    # Windows matches the preference against the path the program was started by. The Start-menu shortcut
+    # starts QGIS by its long path, qgis.bat by the short 8.3 one (and Qgis2threejs' 3D process and the web
+    # view follow QGIS's own path): both forms are given the preference
+    out = []
+    for p in progs:
+        # (short folders, the program's own name: C:\PROGRA~1\QGIS44~1.0\apps\Qt6\bin\QtWebEngineProcess.exe)
+        for q in (_long(p), os.path.join(_winpath(os.path.dirname(p), True), os.path.basename(p))):
+            if q.lower() not in {o.lower() for o in out}:
+                out.append(q)
+    return out
 
 
 def prefer_high_performance():
@@ -198,3 +231,20 @@ def describe(renderer):
         api = {"D3D11": "Direct3D 11", "D3D9": "Direct3D 9"}.get(api, api)
         return f"{m.group(2).strip()}" + (f" ({api})" if api else "")
     return renderer or "unknown"
+
+
+def short_name(renderer):
+    """'Radeon 890M' from 'ANGLE (AMD, Radeon(TM) 890M Graphics (0x0000150E) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+    'AMD Radeon(TM) 890M Graphics (Direct3D 11)' or 'Radeon(TM) 890M Graphics': the graphics card in a few words
+    for the status bar."""
+    s = (renderer or "").strip()
+    m = re.match(r"ANGLE \((?:[^,]+), (.+?)(?:, [^,]*)?\)$", s)
+    if m:
+        s = m.group(1)
+    s = re.sub(r"\(0x[0-9A-Fa-f]+\)", "", s)                     # device id
+    s = re.sub(r"\((?:Direct3D|OpenGL|Vulkan)[^)]*\)", "", s)
+    s = re.sub(r"\s*(Direct3D\s*\d+.*|OpenGL.*|Vulkan.*|vs_\d.*)$", "", s)   # API details
+    s = re.sub(r"\((?:TM|R)\)|™|®", "", s, flags=re.I)
+    s = re.sub(r"\b(AMD|NVIDIA|Intel|Microsoft|Corporation|Graphics|GPU)\b", "", s, flags=re.I)
+    return re.sub(r"\s+", " ", s).strip(" ,") or (renderer or "")
+

@@ -1,0 +1,10 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='6 6 52 52'>
+<g stroke='#F6CF6A' stroke-width='1.1' stroke-linejoin='round'><polygon points='32.0,10.0 51.1,21.0 32.0,32.0' fill='#F6CF6A' />
+<polygon points='51.1,21.0 51.1,43.0 32.0,32.0' fill='#E2A72E' />
+<polygon points='51.1,43.0 32.0,54.0 32.0,32.0' fill='#A9690F' />
+<polygon points='32.0,54.0 12.9,43.0 32.0,32.0' fill='#C9861A' />
+<polygon points='12.9,43.0 12.9,21.0 32.0,32.0' fill='#E9B443' />
+<polygon points='12.9,21.0 32.0,10.0 32.0,32.0' fill='#FADB86' />
+</g><polygon points='23.0,7.0 41.0,17.4 41.0,57.4 23.0,47.0' fill='#E8341C' fill-opacity='0.16' stroke='#F0472E' stroke-width='1.8' stroke-linejoin='round'/>
+<line x1='23.0' y1='26.80' x2='41.0' y2='37.20' stroke='#F0472E' stroke-width='1.2' stroke-dasharray='2.2 2'/>
+</svg>

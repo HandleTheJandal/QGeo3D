@@ -14,7 +14,7 @@ import json
 import os
 from collections import OrderedDict
 
-from qgis.PyQt.QtCore import QObject, pyqtSignal
+from qgis.PyQt.QtCore import QObject, QTimer, pyqtSignal
 from qgis.core import Qgis, QgsMessageLog
 
 LOG_TAG = "QGeo 3D"
@@ -167,14 +167,18 @@ class Q3DHook(QObject):
         self.labels = OrderedDict()         # name -> label spec
         self.edgesVisible = True
         self.sectionSpec = None             # dict sent to Q2T4.setSection, re-pushed after reloads
+        self.levelSpec = None               # horizontal section {rl, width, enabled, showFrame} (Q2T4.setLevel)
         self.overlays = OrderedDict()       # name -> JSON spec (drillholes, strings)
         self.snapOpts = {}
         self.hiddenMeshes = set()           # mesh ids switched off (kept across page reloads)
         self.blockPayloads = OrderedDict()  # id -> JSON spec
         self.blockModels = OrderedDict()    # id -> BlockModel
         self.hudSpec = {"chip": None, "inset": None}
+        from qgis.PyQt.QtCore import QSettings
+        self.measureUnit = str(QSettings().value("QGeo3D/measureUnit", "auto") or "auto")   # measure tools' unit
         self.webToolbar = False             # the in-view button bar: only when the native toolbar couldn't be added
         self.queryMode = False
+        self.queryOnly = None             # Query: only these (the picked layer), or None = anything clicked
         self.gridOn = True                  # coordinate grid in aligned views
         self.viewCoordOn = True             # view-plane coordinate under the scale bar
         try:
@@ -184,9 +188,12 @@ class Q3DHook(QObject):
             self.insetPos = _s.value("/QGeo3D/insetPos", "bl") or "bl"
             self.chipOn = str(_s.value("/QGeo3D/chipOn", "true")).lower() in ("true", "1")
             self.scaleOn = str(_s.value("/QGeo3D/scaleOn", "true")).lower() in ("true", "1")
+            self.logoOn = str(_s.value("/QGeo3D/logoOn", "true")).lower() in ("true", "1")
         except Exception:
+            self.logoOn = True
             self.insetOn, self.insetPos, self.chipOn, self.scaleOn = True, "bl", True, True
         self.hiddenOverlays = set()
+        self.ghostOverlays = set()          # not drawn, only snapped to (their QGIS layer is drawn instead)
         self._window = None
         self._page = None
         self._counter = 0
@@ -197,10 +204,16 @@ class Q3DHook(QObject):
         import qgis.utils
         return qgis.utils.plugins.get("Qgis2threejs")
 
+    plain = False       # True: the 3D window was opened as plain Qgis2threejs - QGeo 3D stays out of it
+
     def window(self, open_if_needed=False):
         p = self.q2t_plugin()
         if p is None:
             raise RuntimeError("Qgis2threejs plugin is not installed/enabled.")
+        if self.plain:
+            if not open_if_needed:
+                return None                 # not ours to hook: opened with Qgis2threejs' own button
+            self.plain = False              # QGeo 3D was asked for its viewer: it takes the window over
         w = p.liveExporter
         if w is not None and self._closing(w):
             # a window that was just closed is deleted later; let that happen before deciding
@@ -303,7 +316,7 @@ class Q3DHook(QObject):
     def unload(self):
         try:
             if self._page is not None:
-                self.js("window.Q2T4 && (Q2T4.clearSection(), Q2T4.clear())")
+                self.js("window.Q2T4 && (Q2T4.setLevel && Q2T4.setLevel(null), Q2T4.clearSection(), Q2T4.clear())")
         except RuntimeError:
             pass
         self._disconnect()
@@ -370,8 +383,18 @@ class Q3DHook(QObject):
         return bool(self.js("!!(window.app && app.scene && app.scene.userData && app.scene.userData.origin)", wait=True))
 
     def inject(self):
+        import re
         with open(JS_PATH, "r", encoding="utf-8") as fh:
-            self.js(fh.read())
+            src = fh.read()
+        self.js(src)
+        m = re.search(r'var VERSION = "([^"]+)"', src)
+        ver = m.group(1) if m else None
+        if ver and getattr(self, "_injectedVersion", None) not in (None, ver):
+            # a newer page module replaced the old one (plugin updated while the window was open): it starts
+            # empty, so the wireframes, strings, blocks and section go back in
+            from qgis.PyQt.QtCore import QTimer
+            QTimer.singleShot(0, self._sceneLoadedWork)
+        self._injectedVersion = ver
 
     def _push(self, mid):
         self.js(f"Q2T4.addMesh({json.dumps(mid)}, {self.payloads[mid]});")
@@ -400,6 +423,8 @@ class Q3DHook(QObject):
         self._pushUi()
         self._pushExtras()
         self.tuneGpu()
+        for ms in (600, 2500):                   # (saved wireframes come back a moment later): nothing in view -> ours
+            QTimer.singleShot(ms, lambda: self.js("window.Q2T4 && Q2T4.ensureInView && Q2T4.ensureInView()"))
 
     # ------------------------------------------------------- tubes / labels
     def setTubes(self, name, spec):
@@ -418,7 +443,26 @@ class Q3DHook(QObject):
             self.labels[name] = spec
         self.js(f"window.Q2T4 && Q2T4.setLabels && Q2T4.setLabels({json.dumps(name)}, {json.dumps(spec)})")
 
+    # ------------------------------------------------------- wheel zoom speed
+    ZOOM_KEY = "/QGeo3D/zoomSpeed"
+    ZOOM_DEFAULT = 2.0
+
+    def zoomSpeed(self):
+        from qgis.PyQt.QtCore import QSettings
+        try:
+            return float(QSettings().value(self.ZOOM_KEY, self.ZOOM_DEFAULT))
+        except (TypeError, ValueError):
+            return self.ZOOM_DEFAULT
+
+    def setZoomSpeed(self, v=None):
+        """Mouse-wheel zoom speed in the 3D view (1 = Qgis2threejs' own). Remembered; None re-sends the stored one."""
+        from qgis.PyQt.QtCore import QSettings
+        if v is not None:
+            QSettings().setValue(self.ZOOM_KEY, float(v))
+        self.js(f"window.Q2T4 && Q2T4.setZoomSpeed && Q2T4.setZoomSpeed({self.zoomSpeed():g})")
+
     def _pushExtras(self):
+        self.setZoomSpeed()
         for n, sp in self.tubes.items():
             self.js(f"Q2T4.setTubes({json.dumps(n)}, {json.dumps(sp)})")
         for n, sp in self.labels.items():
@@ -455,12 +499,21 @@ class Q3DHook(QObject):
     # ----------------------------------------------------------------- UI
     def _pushUi(self):
         self.js(f"window.Q2T4 && (Q2T4.setToolbarVisible({'true' if self.webToolbar else 'false'}), "
-                f"Q2T4.setHud({json.dumps(self.hudSpec)}), Q2T4.setQueryMode({'true' if self.queryMode else 'false'}), "
+                f"Q2T4.setHud({json.dumps(self.hudSpec)}), Q2T4.setQueryOnly && Q2T4.setQueryOnly({json.dumps(self.queryOnly)}), Q2T4.setQueryMode({'true' if self.queryMode else 'false'}), "
                 f"Q2T4.setGrid && Q2T4.setGrid({'true' if self.gridOn else 'false'}), "
+                f"Q2T4.setMeasureUnit && Q2T4.setMeasureUnit({json.dumps(self.measureUnit)}), "
                 f"Q2T4.setViewCoord && Q2T4.setViewCoord({'true' if self.viewCoordOn else 'false'}), "
                 f"Q2T4.setInset && Q2T4.setInset({'true' if self.insetOn else 'false'}, {json.dumps(self.insetPos)}), "
                 f"Q2T4.setChip && Q2T4.setChip({'true' if self.chipOn else 'false'}), "
-                f"Q2T4.setScaleBar && Q2T4.setScaleBar({'true' if self.scaleOn else 'false'}))")
+                f"Q2T4.setScaleBar && Q2T4.setScaleBar({'true' if self.scaleOn else 'false'}), "
+                f"Q2T4.setLogo && Q2T4.setLogo({'true' if getattr(self, 'logoOn', True) else 'false'}))")
+
+    def setLogo(self, on):
+        """QGeo 3D logo at the bottom left of the 3D view (opposite the X Y Z axes). Remembered."""
+        from qgis.PyQt.QtCore import QSettings
+        self.logoOn = bool(on)
+        QSettings().setValue("/QGeo3D/logoOn", self.logoOn)
+        self.js(f"window.Q2T4 && Q2T4.setLogo && Q2T4.setLogo({'true' if self.logoOn else 'false'})")
 
     def setScaleBar(self, on):
         """Whole scale bar box (bar, CRS name, view coordinate). Remembered."""
@@ -495,6 +548,13 @@ class Q3DHook(QObject):
         self.gridOn = bool(on)
         self.js(f"window.Q2T4 && Q2T4.setGrid && Q2T4.setGrid({'true' if on else 'false'})")
 
+    def setMeasureUnit(self, u):
+        """The measure tools' unit: 'auto' (the project's: m / km, or ft / mi) or m, km, ft, yd, mi."""
+        from qgis.PyQt.QtCore import QSettings
+        self.measureUnit = u
+        QSettings().setValue("QGeo3D/measureUnit", u)
+        self.js(f"window.Q2T4 && Q2T4.setMeasureUnit && Q2T4.setMeasureUnit({json.dumps(u)})")
+
     def setHud(self, **kw):
         self.hudSpec.update(kw)
         if self._page is not None:
@@ -509,6 +569,8 @@ class Q3DHook(QObject):
         self.window(open_if_needed=True)
         if self.sceneReady():
             self.inject()
+            if on and self.queryOnly is not None:
+                self.js(f"Q2T4.setQueryOnly({json.dumps(self.queryOnly)})")
             self.js(f"Q2T4.setQueryMode({'true' if on else 'false'})")
 
     def poll(self):
@@ -577,6 +639,8 @@ class Q3DHook(QObject):
             self.js(f"Q2T4.setOverlay({json.dumps(name)}, {spec})")
             if name in self.hiddenOverlays:
                 self.js(f"Q2T4.setOverlayVisible({json.dumps(name)}, false)")
+            if name in self.ghostOverlays:
+                self.js(f"Q2T4.setOverlayGhost({json.dumps(name)}, true)")
         if self.snapOpts:
             self.js(f"Q2T4.setSnap({json.dumps(self.snapOpts)})")
 
@@ -585,6 +649,7 @@ class Q3DHook(QObject):
         if spec is None:
             self.overlays.pop(name, None)
             self.hiddenOverlays.discard(name)
+            self.ghostOverlays.discard(name)
             self.js(f"window.Q2T4 && Q2T4.removeOverlay({json.dumps(name)})")
             self.itemsChanged.emit()
             return
@@ -594,6 +659,15 @@ class Q3DHook(QObject):
             self.js(f"Q2T4.setOverlay({json.dumps(name)}, {self.overlays[name]})")
             if name in self.hiddenOverlays:
                 self.js(f"Q2T4.setOverlayVisible({json.dumps(name)}, false)")
+            if name in self.ghostOverlays:
+                self.js(f"Q2T4.setOverlayGhost({json.dumps(name)}, true)")
+        self.itemsChanged.emit()
+
+    def setOverlayGhost(self, name, on):
+        """on: the overlay is not drawn but is still snapped to (its QGIS layer is drawn in 3D instead)."""
+        (self.ghostOverlays.add if on else self.ghostOverlays.discard)(name)
+        self.js(f"window.Q2T4 && Q2T4.setOverlayGhost && Q2T4.setOverlayGhost({json.dumps(name)}, "
+                f"{'true' if on else 'false'})")
         self.itemsChanged.emit()
 
     def setOverlayVisible(self, name, visible):
@@ -620,21 +694,26 @@ class Q3DHook(QObject):
     def stopDigitise(self):
         self.js("window.Q2T4 && Q2T4.stopDigitise()")
 
-    def takeEvents(self):
-        if self._page is None:
-            return []
-        try:
-            s = self.js("window.Q2T4 && Q2T4.takeEvents ? Q2T4.takeEvents() : '[]'", wait=True)
-        except RuntimeError:            # page deleted
-            return []
-        return json.loads(s) if s else []
-
     # ----------------------------------------------------------- section
     def _pushSection(self):
         if self.sectionSpec is None:
             self.js("window.Q2T4 && Q2T4.clearSection()")
         else:
             self.js(f"window.Q2T4 && Q2T4.setSection({json.dumps(self.sectionSpec)})")
+        self.js(f"window.Q2T4 && Q2T4.setLevel && Q2T4.setLevel({json.dumps(self.levelSpec)})")
+
+    def setLevel(self, spec):
+        """Horizontal section: {rl, width, enabled, showFrame} (map units), or None to remove it."""
+        self.levelSpec = spec
+        if self._page is not None and self.sceneReady():
+            self.inject()
+            self.js(f"window.Q2T4 && Q2T4.setLevel && Q2T4.setLevel({json.dumps(spec)})")
+
+    def clipSpec(self):
+        """What the 3D view is clipped to, for picking: the section spec plus the level (if any)."""
+        if self.levelSpec is None:
+            return self.sectionSpec
+        return dict(self.sectionSpec or {}, level=self.levelSpec)
 
     def demProfileRange(self, section, samples=100):
         """(min, max) elevation of the DEM layers shown in the 3D view along the slab, or None."""
@@ -688,6 +767,7 @@ class Q3DHook(QObject):
         mid = mid or f"wf{self._counter}"
         color = color or PALETTE[(self._counter - 1) % len(PALETTE)]
 
+        was = json.loads(self.payloads[mid]) if mid in self.payloads else None     # redrawn after an edit
         offset, local = mesh.local_frame()
         edges, _ = mesh.edges()
         spec = {
@@ -700,8 +780,13 @@ class Q3DHook(QObject):
             "edgeColor": edgeColor,
             "opacity": float(opacity),
         }
+        if was is not None and was.get("noEdges"):
+            spec["noEdges"] = True                # triangle edges switched off for it stay off
         self.payloads[mid] = json.dumps(spec)
         self.meshes[mid] = mesh
+        self.__dict__.setdefault("_meshStyles", {}).pop(mid, None)
+        if was is not None:
+            self._styleNotify(mid)
 
         self.window(open_if_needed=True)
         if self.sceneReady():
@@ -724,6 +809,11 @@ class Q3DHook(QObject):
         (self.hiddenMeshes.discard if visible else self.hiddenMeshes.add)(mid)
         fn = "setBlocksVisible" if mid in self.blockPayloads else "setVisible"
         self.js(f"window.Q2T4 && Q2T4.{fn}({json.dumps(mid)}, {'true' if visible else 'false'})")
+        for cb in list(self.__dict__.get("_visWatchers", [])):
+            try:
+                cb(mid, bool(visible))
+            except Exception as e:                 # a watcher whose widgets are gone
+                log(f"Visibility watcher: {e}")
         self.itemsChanged.emit()
 
     def clear(self):
@@ -732,6 +822,43 @@ class Q3DHook(QObject):
         self.hiddenMeshes.clear()
         self.js("window.Q2T4 && Q2T4.clear()")
         self.itemsChanged.emit()
+
+    def meshStyle(self, mid):
+        """{'color', 'opacity', 'edges'} of a wireframe as it is drawn now."""
+        st = self.__dict__.setdefault("_meshStyles", {}).get(mid)
+        if st is None and mid in self.payloads:
+            spec = json.loads(self.payloads[mid])
+            st = {"color": spec.get("color"), "opacity": float(spec.get("opacity", 1.0)),
+                  "edges": not spec.get("noEdges")}
+            self._meshStyles[mid] = st
+        return dict(st or {})
+
+    def setMeshStyle(self, mid, color=None, opacity=None, edges=None):
+        """Colour / opacity (0-1) / triangle edges of one wireframe; kept when the view is rebuilt."""
+        if mid not in self.payloads:
+            return
+        spec = json.loads(self.payloads[mid])
+        js = {}
+        if color:
+            spec["color"] = js["color"] = str(color)
+        if opacity is not None:
+            spec["opacity"] = js["opacity"] = max(0.0, min(1.0, float(opacity)))
+        if edges is not None:
+            spec["noEdges"] = not edges
+            js["edges"] = bool(edges)
+        self.payloads[mid] = json.dumps(spec)
+        self.__dict__.setdefault("_meshStyles", {})[mid] = {
+            "color": spec.get("color"), "opacity": float(spec.get("opacity", 1.0)), "edges": not spec.get("noEdges")}
+        self.js(f"window.Q2T4 && Q2T4.setStyle({json.dumps(mid)}, {json.dumps(js)})")
+        self._styleNotify(mid)
+
+    def _styleNotify(self, mid):
+        """A wireframe's colour / opacity / edges changed (menu, Layer tab, redraw): whatever shows them follows."""
+        for cb in list(self.__dict__.get("_styleWatchers", [])):
+            try:
+                cb(mid)
+            except Exception as e:                 # a watcher whose widgets are gone
+                log(f"Style watcher: {e}")
 
     def setEdgesVisible(self, visible):
         self.edgesVisible = bool(visible)

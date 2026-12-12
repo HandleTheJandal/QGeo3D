@@ -12,7 +12,8 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox
 
 from ..core import tables as T
 
-FILTER = "Tables (*.csv *.CSV *.txt *.tsv *.xlsx *.XLSX *.xlsm *.ods);;CSV (*.csv *.CSV *.txt *.tsv);;Excel (*.xlsx *.XLSX *.xlsm)"
+FILTER = ("Tables (*.csv *.CSV *.txt *.tsv *.xlsx *.XLSX *.xlsm *.xls *.XLS *.ods);;CSV (*.csv *.CSV *.txt *.tsv);;"
+          "Excel (*.xlsx *.XLSX *.xlsm *.xls *.XLS)")
 KEY_DIR = "/QGeo3D/lastTableDir"
 KEY_DIPDOWN = "/QGeo3D/dipPositiveDown"
 NONE = "(none)"
@@ -35,7 +36,7 @@ class TableSource(QWidget):
         b.clicked.connect(self.browse)
         self.cbSheet = QComboBox()
         self.cbSheet.setMinimumWidth(110)
-        self.cbSheet.currentIndexChanged.connect(lambda _i: self._read())
+        self.cbSheet.currentIndexChanged.connect(lambda *_: self._read())
         self.spHead = QSpinBox()
         self.spHead.setRange(0, 60)
         self.spHead.setSpecialValueText("auto")
@@ -344,7 +345,7 @@ class BlockTableDialog(QDialog):
             sp.setValue(5.0)
             h.addWidget(cb, 2)
             h.addWidget(sp, 1)
-            cb.currentTextChanged.connect(lambda t, sp=sp: sp.setEnabled(t == "(fixed size)"))
+            cb.currentTextChanged.connect(lambda *_, cb=cb, sp=sp: sp.setEnabled(cb.currentText() == "(fixed size)"))
             self.size[role] = (cb, sp)
             f.addRow(lab, w)
         self.leName = QLineEdit()
@@ -400,4 +401,4 @@ class BlockTableDialog(QDialog):
         for role, (cb, sp) in self.size.items():
             cols[role] = sp.value() if cb.currentText() == "(fixed size)" else cb.currentText()
         return dict(self.src.spec(), cols=cols, name=self.leName.text().strip() or "blocks",
-                    header=getattr(self, "lfHeader", {}) or {})
+                    lf_header=getattr(self, "lfHeader", {}) or {})

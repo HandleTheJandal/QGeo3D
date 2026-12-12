@@ -39,18 +39,20 @@ class DmFile:
         b = self.raw
         def sane(v):
             return v == v and 0 < v < 100000 and v == int(v)
-        ext = struct.unpack_from("<d", b, 25 * 8)[0]
-        sgl = struct.unpack_from("<f", b, 25 * 4)[0]
-        if sane(ext):
-            self.wsize, self.ftype = 8, "<f8"
-        elif sane(sgl):
-            self.wsize, self.ftype = 4, "<f4"
+        for end in "<>":                       # little-endian (PC); big-endian (older Unix workstation files)
+            if sane(struct.unpack_from(end + "d", b, 25 * 8)[0]):
+                self.wsize, self.ftype = 8, end + "f8"
+                break
+            if sane(struct.unpack_from(end + "f", b, 25 * 4)[0]):
+                self.wsize, self.ftype = 4, end + "f4"
+                break
         else:
             raise ValueError(f"Not a Datamine .dm file: {self.path}")
+        self.end = self.ftype[0]
         self.psize = PAGE_WORDS * self.wsize
 
     def _num(self, i):
-        return struct.unpack_from("<d" if self.wsize == 8 else "<f", self.raw, i * self.wsize)[0]
+        return struct.unpack_from(self.end + ("d" if self.wsize == 8 else "f"), self.raw, i * self.wsize)[0]
 
     def _txt(self, i):
         o = i * self.wsize
@@ -305,7 +307,7 @@ def read_blockmodel(path):
 @gdal_soft
 def write_drillholes_gpkg(path, out_path, epsg):
     """Datamine drillholes -> GeoPackage layer 'intervals' (LineStringZ, every field). Returns count."""
-    from osgeo import ogr, osr
+    from osgeo import ogr
     from .q2thook import is_protected
     if is_protected(out_path):
         raise PermissionError(f"Ringfenced location, not writing: {out_path}")

@@ -15,9 +15,11 @@ import os
 from qgis.gui import QgsCustomDropHandler
 from qgis.PyQt.QtCore import QEvent, QObject, QTimer
 
-MINING = {".tridb", ".dm", ".bmf", ".mdl", ".dtm", ".dhdb", ".str", ".dat", ".omf", ".msh"}
+MINING = {".tridb", ".dm", ".bmf", ".mdl", ".dtm", ".dhdb", ".str", ".dat", ".omf", ".msh",
+          ".mod", ".sus", ".den", ".grd", ".gdb"}   # (.mod / .sus / .den: UBC-GIF inversion models with their
+                                                    #  .msh; .grd: binary grids GDAL can't open; .gdb: line databases)
 WIREFRAME = {".dxf", ".obj", ".gpkg", ".shp"}
-TABLES = {".csv", ".txt", ".tsv", ".xlsx", ".xlsm", ".ods"}
+TABLES = {".csv", ".txt", ".tsv", ".xlsx", ".xlsm", ".xls", ".ods"}
 CLOUDS = {".las", ".laz"}                # 3D window / panel only: QGIS opens them itself on the map
 ALL = MINING | WIREFRAME | TABLES | CLOUDS
 
@@ -86,6 +88,12 @@ class MiningDropHandler(QgsCustomDropHandler):
             return False
         if e == ".dat" and not is_micromine(file):
             return False
+        if e == ".gdb" and not os.path.isfile(file):
+            return False                         # a file geodatabase (a folder): QGIS opens it itself
+        if e == ".grd":
+            from ..core.grdfile import is_grd
+            if not is_grd(file):
+                return False                     # Surfer etc.: QGIS opens them itself
         QTimer.singleShot(0, lambda: self.dock.openDropped([file]))
         return True
 
@@ -102,9 +110,99 @@ class ViewDropCatcher(QObject):
         self.w, self.view, self.on_drop = window, view_widget, on_drop
         self.overlay = None
         QApplication.instance().installEventFilter(self)
+        # A drag that comes straight from Explorer onto the view never reaches QGIS: the view is another
+        # process's window, so Windows sends the drag there. On Windows the mouse is watched instead: the left
+        # button pressed outside the view and still held when the pointer is over it is a drag from elsewhere -
+        # the catcher is laid over the view, and Windows then hands the drag to it.
+        self._btn = None                 # where the left button went down: "in" / "out" / None (up)
+        self._key = None
+        self._pressWin = None            # (window, rectangle) the button went down on, outside the view
+        self._poll = None
+        if os.name == "nt":
+            try:
+                import ctypes
+                self._key = ctypes.windll.user32.GetAsyncKeyState
+                self._poll = QTimer(self)
+                self._poll.setInterval(80)
+                self._poll.timeout.connect(self._watchMouse)
+                self._poll.start()
+            except Exception:            # nosec B110 - without it, drops still work over the panels
+                self._poll = None
+
+    def _overView(self, pos):
+        from qgis.PyQt.QtCore import QPoint, QRect
+        v = self.view
+        if v is None or not v.isVisible() or not self.w.isVisible() or self.w.isMinimized():
+            return False
+        return QRect(v.mapToGlobal(QPoint(0, 0)), v.size()).contains(pos)
+
+    def _watchMouse(self):
+        from qgis.PyQt.QtGui import QCursor
+        try:
+            down = bool(self._key(0x01) & 0x8000)
+            pos = QCursor.pos()
+            over = self._overView(pos)
+        except Exception:                # window gone
+            if self._poll is not None:
+                self._poll.stop()
+            return
+        if not down:
+            if self._btn is not None and self.overlay is not None and self.overlay.isVisible():
+                QTimer.singleShot(400, self.hide)     # a drop on it hides it itself; anything else: hide
+            self._btn = None
+            return
+        if self._btn is None:            # pressed just now: rotating / picking in the view, or a drag elsewhere
+            self._btn = "in" if over else "out"
+            try:
+                self._pressWin = self._winRect(pos) if self._btn == "out" else None
+            except Exception:
+                self._pressWin = None
+            return
+        if self._btn == "out" and over and (self.overlay is None or not self.overlay.isVisible()):
+            from qgis.PyQt.QtWidgets import QApplication
+            if QApplication.mouseButtons():          # a drag inside QGIS itself: Qt's own events cover it
+                return
+            if self._moving():                       # a window being moved over the view (a Save As dialog ...)
+                return
+            self.show()
+
+    def _winRect(self, pos=None):
+        """(window, its rectangle) - the top-level window under the pointer (pos), or the one recorded."""
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        if pos is not None:
+            u.WindowFromPoint.restype = wintypes.HWND
+            u.WindowFromPoint.argtypes = [wintypes.POINT]
+            u.GetAncestor.restype = wintypes.HWND
+            u.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+            r = self.view.devicePixelRatioF() if hasattr(self.view, "devicePixelRatioF") else 1.0
+            h = u.WindowFromPoint(wintypes.POINT(int(pos.x() * r), int(pos.y() * r)))
+            h = u.GetAncestor(h, 2) if h else None          # GA_ROOT
+        else:
+            h = self._pressWin[0] if self._pressWin else None
+        if not h:
+            return None
+        rc = wintypes.RECT()
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.GetWindowRect(h, ctypes.byref(rc))
+        return h, (rc.left, rc.top, rc.right, rc.bottom)
+
+    def _moving(self):
+        """The window the button went down on has moved since: it is being dragged by its title bar, not a file."""
+        try:
+            now = self._winRect()
+            return bool(self._pressWin and now and now[1] != self._pressWin[1])
+        except Exception:                # can't tell: as before
+            return False
 
     def remove(self):
         from qgis.PyQt.QtWidgets import QApplication
+        if self._poll is not None:
+            try:
+                self._poll.stop()
+            except RuntimeError:
+                pass
         try:
             QApplication.instance().removeEventFilter(self)
         except RuntimeError:

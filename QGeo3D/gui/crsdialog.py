@@ -35,11 +35,6 @@ def remember(path, crs, dont_ask):
     s.setValue(KEY_LAST, crs.authid() or crs.toWkt())
 
 
-def forget_folder(path):
-    s = QSettings()
-    s.remove(KEY_SKIP + _fkey(os.path.dirname(path)))
-
-
 class CrsDialog(QDialog):
 
     def __init__(self, parent, title, message, xyz=None, default=None, allow_remember=True):
@@ -87,7 +82,10 @@ def ask_source_crs(parent, path, xyz=None, force=False, current=None):
     if rem is not None and skip and not force:
         return rem
     last = QgsCoordinateReferenceSystem(QSettings().value(KEY_LAST, "") or "")
-    default = current or rem or (last if last.isValid() else None) or QgsProject.instance().crs()
+    prj = QgsProject.instance().crs()
+    prj = prj if prj.isValid() and not prj.isGeographic() else None
+    # the project's own (projected) CRS first: the last one used may belong to another project and region
+    default = current or rem or prj or (last if last.isValid() else None) or QgsProject.instance().crs()
     name = os.path.basename(path)
     msg = (f"<b>{name}</b> doesn't record its coordinate system. Which one are its coordinates in?"
            if own is None else f"Coordinate system of <b>{name}</b>:")

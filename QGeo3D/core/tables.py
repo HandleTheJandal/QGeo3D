@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tables from CSV / TXT / Excel (.xlsx, .xlsm, .ods) through GDAL/OGR, read only.
+"""Tables from CSV / TXT / Excel (.xlsx, .xlsm, .xls 97-2003, .ods) through GDAL/OGR, read only.
 
 Cells are read as text with headers off, then the header row is found (the first row of
 mostly non-numeric labels within the first 30 rows - sheets often have a title block above
@@ -10,7 +10,7 @@ Field tuples follow mmdat: (name, type, width, decimals).
 import os
 import re
 
-TABLE_EXT = (".csv", ".txt", ".tsv", ".xlsx", ".xlsm", ".ods")
+TABLE_EXT = (".csv", ".txt", ".tsv", ".xlsx", ".xlsm", ".xls", ".ods")
 
 
 def _open(path, raw=True):
@@ -21,6 +21,16 @@ def _open(path, raw=True):
         if ext == ".tsv":
             opts.append("SEPARATOR=TAB")
         ds = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_READONLY, allowed_drivers=["CSV"], open_options=opts)
+    elif ext == ".xls":                 # Excel 97-2003: the XLS driver takes these as config options
+        conf = {"OGR_XLS_HEADERS": "DISABLE", "OGR_XLS_FIELD_TYPES": "STRING"} if raw else {}
+        old = {k: gdal.GetConfigOption(k) for k in conf}
+        try:
+            for k, v in conf.items():
+                gdal.SetConfigOption(k, v)
+            ds = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_READONLY, allowed_drivers=["XLS"])
+        finally:
+            for k, v in old.items():
+                gdal.SetConfigOption(k, v)
     else:
         opts = ["HEADERS=DISABLE", "FIELD_TYPES=STRING"] if raw else []
         ds = gdal.OpenEx(path, gdal.OF_VECTOR | gdal.OF_READONLY, open_options=opts)
@@ -229,14 +239,25 @@ _UNDERSCORE_SIZE = {"dx": ("east", "x", "e", "easting", "xc"), "dy": ("north", "
                     "dz": ("rl", "z", "elevation", "elev", "zc")}
 
 
+_FEET_TAIL = re.compile(r"(^|[^a-z])(ft|feet|foot)[\)\]]?$|[a-z](ft|feet)$")
+_METRE_TAIL = re.compile(r"(^|[^a-z])(m|metres|meters)[\)\]]?$")
+
+
 def guess(fields, role, numeric=None):
     """Best field name for a role, or None. Exact names first (also with grid / datum / unit words
     removed, so 'X_MGA94', 'MGA_E' and 'Depth (m)' match), then names starting or ending with one."""
     if numeric is None:
         numeric = role not in ("hole",)
     cands = [f[0] for f in fields if (f[1] in "RLFN") or not numeric]
-    # metres before feet ("Max_Depth_m" over "Max_Depth_ft"); grid / true azimuths before magnetic
-    cands.sort(key=lambda c: (1 if re.search(r"(ft|feet)$", _n(c)) else 0) +
+    # the project's unit first: metres before feet ("Max_Depth_m" over "Max_Depth_ft"), feet first in a US ft
+    # project ("Depth (ft)" over "Depth (m)"); grid / true azimuths before magnetic
+    try:
+        from .units import unit
+        feet_first = unit() == "ft"
+    except Exception:
+        feet_first = False
+    other = _METRE_TAIL if feet_first else _FEET_TAIL
+    cands.sort(key=lambda c: (1 if other.search(c.lower()) else 0) +
                (2 if role == "azimuth" and _MAGNETIC.search(c) else 0))
     pats = ROLES[role]
     if role in ("dx", "dy", "dz"):

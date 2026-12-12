@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Block models: Micromine .DAT (EAST/NORTH/RL centres, _EAST/_NORTH/_RL sizes),
-Datamine .dm (core/dmfile.py), Vulcan .bmf (core/bmf.py) and Surpac .mdl (core/surpac.py).
+Datamine .dm (core/dmfile.py), Vulcan .bmf (core/bmf.py), Surpac .mdl (core/surpac.py) and UBC-GIF inversion
+voxels .msh + .mod (core/ubc.py).
 
 Read only. Block centres/sizes are kept in model coordinates; rotated models carry
 `rot` (3x3, model -> world) and `origin` (world position of model 0,0,0). Blocks are filtered and colour-classified in Python, then sent to the 3D view
@@ -200,6 +201,9 @@ class BlockModel:
         if ext == ".mdl":
             from .surpac import read_mdl
             return cls.from_dict(read_mdl(path), path)
+        from . import ubc
+        if (ext == ".msh" and ubc.is_msh(path)) or ext in ubc.MODEL_EXTS:
+            return cls.from_dict(ubc.read_blockmodel(path), path)    # UBC-GIF inversion voxels
         return cls(path)
 
     def set_crs(self, src, dst):
@@ -251,9 +255,10 @@ class BlockModel:
     def grade_info(self, field):
         return FN.grade_info(field) if field else None
 
-    def breaks(self, field):
+    def breaks(self, field, idx=None):
         """[(lo, hi, colour, label)] graduated classes for a continuous field, or None for a
-        coded one (resource category, or <= 10 distinct values)."""
+        coded one (resource category, or <= 10 distinct values). Equal-count classes are taken over the
+        blocks `idx` when given (the ones shown), so a cut-off still spreads the colours."""
         st = getattr(self, "styles", {}).get(field)
         if st is not None:
             return [tuple(c) for c in st["classes"]] if st["kind"] == "range" else None
@@ -275,7 +280,9 @@ class BlockModel:
         u = np.unique(v[good])
         if 0 < len(u) <= 10 and not info:
             return None
-        qs = np.unique(np.quantile(v[good], np.linspace(0, 1, 7))) if good.any() else []
+        vq = v[idx] if idx is not None and len(idx) else v
+        gq = ~np.isnan(vq)
+        qs = np.unique(np.quantile(vq[gq], np.linspace(0, 1, 7))) if gq.any() else []
         ramp = ["#2c7bb6", "#00a6ca", "#90eb9d", "#f9d057", "#f29e2e", "#d7191c"]
         return [(qs[i], qs[i + 1] if i < len(qs) - 2 else None, ramp[min(i, 5)], f"{qs[i]:.3g} – {qs[i + 1]:.3g}")
                 for i in range(len(qs) - 1)]
@@ -313,7 +320,7 @@ class BlockModel:
             return [c for c in out if len(c[2])]
         v = np.asarray(self.data[field], float)[idx]
         out = []
-        br = self.breaks(field)
+        br = self.breaks(field, idx)
         if br is None:
             names = self.category_labels(field)
             cat = bool(names)
@@ -417,10 +424,29 @@ class BlockModel:
                 hide |= np.isnan(col)              # no density = air
         return hide
 
-    def select(self, field, min_value=None, exclude_air=True):
-        """Blocks to show: optional minimum of the colour field, and not hidden by the hide rule.
-        exclude_air: True = the model's default rule, False/'' = hide nothing, or a rule string."""
+    FILTER_OPS = (">=", ">", "<=", "<", "==", "!=")
+    SHRINK_MAX = 400000         # shrunk solid blocks draw 12 triangles each: not for more blocks than this
+
+    def filter_mask(self, filters):
+        """True for blocks that pass every (field, op, value) filter; blocks with no value in a filtered
+        field fail it. Unknown fields / ops are ignored."""
         m = np.ones(len(self.xyz), bool)
+        for f, op, v in filters or ():
+            f = self._f(f) if f not in self.data else f
+            if f is None or f not in self.numeric or op not in self.FILTER_OPS:
+                continue
+            col = np.asarray(self.data[f], float)
+            with np.errstate(invalid="ignore"):
+                hit = {"==": np.isclose(col, v), "!=": ~np.isclose(col, v), "<": col < v, "<=": col <= v,
+                       ">": col > v, ">=": col >= v}[op]
+            m &= hit & ~np.isnan(col)
+        return m
+
+    def select(self, field, min_value=None, exclude_air=True, filters=None):
+        """Blocks to show: not hidden by the hide rule, passing every filter (any fields - see filter_mask),
+        and an optional minimum of the colour field.
+        exclude_air: True = the model's default rule, False/'' = hide nothing, or a rule string."""
+        m = self.filter_mask(filters)
         rule = self.default_hide_rule() if exclude_air is True else (exclude_air or "")
         if rule:
             m &= ~self.hide_mask(rule)
@@ -430,7 +456,7 @@ class BlockModel:
 
     def payload(self, field, min_value=None, exclude_air=True, opacity=1.0):
         self._last_args = (field, min_value, exclude_air, opacity)
-        idx = self.select(field, min_value, exclude_air)
+        idx = self.select(field, min_value, exclude_air, getattr(self, "filters", None))
         self.shown = idx
         self.colorField = field
         self.classes = self.classify(field, idx)
@@ -441,11 +467,17 @@ class BlockModel:
         mn, mx = (sel.min(axis=0), sel.max(axis=0)) if len(idx) else (np.zeros(3), np.zeros(3))
         offset = np.round((mn + mx) / 2.0, 3)
         classes = []
+        # solid blocks shrunk about their centres: every block shows all six faces (no shared walls to skip)
+        shrink = float(getattr(self, "shrink", 0.0) or 0.0)
+        self.shrunk = 0.0 < shrink < 1.0 and len(idx) <= self.SHRINK_MAX
         for lab, col, ci in self.classes:
-            mask = face_mask(self.xyz[ci], self.size[ci])
+            if self.shrunk:
+                mask, size = np.full(len(ci), 63, np.uint8), self.size[ci] * (1.0 - shrink)
+            else:
+                mask, size = face_mask(self.xyz[ci], self.size[ci]), self.size[ci]
             classes.append({"label": lab, "color": col, "n": int(len(ci)), "faces": int(_popcount(mask).sum()),
                             "pos": _b64((self.xyz[ci] - offset).astype("<f4")),
-                            "size": _b64(self.size[ci].astype("<f4")),
+                            "size": _b64(size.astype("<f4")),
                             "mask": _b64(mask.astype("u1"))})
         spec = {"name": self.name, "offset": [float(x) for x in offset], "classes": classes,
                 "opacity": float(opacity), "field": field}
@@ -526,7 +558,7 @@ class BlockModel:
         if self.tonnesField:
             return np.nan_to_num(self.data[self.tonnesField][idx]) * FN.tonnes_scale(self.tonnesField), self.tonnesField
         if self.densityField:
-            t = np.prod(self.size[idx], axis=1) * np.nan_to_num(self.data[self.densityField][idx])
+            t = self.block_volume_m3(idx) * np.nan_to_num(self.data[self.densityField][idx])
             how = f"volume × {self.densityField}"
             if self.propField:
                 p = np.nan_to_num(self.data[self.propField][idx])
@@ -545,7 +577,7 @@ class BlockModel:
             t = np.nan_to_num(self.data[self.tonnesField][idx]) * FN.tonnes_scale(self.tonnesField)
             out["tonnes_from"] = self.tonnesField
         elif self.densityField:
-            t = np.prod(self.size[idx], axis=1) * np.nan_to_num(self.data[self.densityField][idx])
+            t = self.block_volume_m3(idx) * np.nan_to_num(self.data[self.densityField][idx])
             out["tonnes_from"] = f"volume × {self.densityField}"
             if self.propField:
                 p = np.nan_to_num(self.data[self.propField][idx])
@@ -566,9 +598,14 @@ class BlockModel:
                 if out["metal_unit"] == "oz":
                     out["oz"] = out["metal"]
         else:
-            vol = np.prod(self.size[idx], axis=1)
-            out["volume"] = float(vol.sum())
+            out["volume"] = float(self.block_volume_m3(idx).sum())
         return out
+
+    def block_volume_m3(self, idx=None):
+        """Block volumes in m³ (block sizes are in the project's units: feet in a US State Plane project)."""
+        from .units import m_per_unit
+        idx = np.arange(len(self)) if idx is None else np.asarray(idx)
+        return np.prod(self.size[idx], axis=1) * m_per_unit() ** 3
 
 
 GPKG_SIZE = ("XINC", "YINC", "ZINC")
@@ -595,7 +632,7 @@ def read_gpkg_placement(path, layer):
 def write_gpkg(bm, out_path, epsg, layer_name="blocks", idx=None):
     """Block centres as PointZ with every field (for QGIS 2D use, filtering by RL, stats).
     idx: only these blocks (large models)."""
-    from osgeo import ogr, osr
+    from osgeo import ogr
     from .q2thook import is_protected
     if is_protected(out_path):
         raise PermissionError(f"Ringfenced location, not writing: {out_path}")

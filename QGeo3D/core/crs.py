@@ -12,7 +12,30 @@ import os
 
 import numpy as np
 
-NO_CRS_EXT = {".dxf", ".obj", ".dm", ".dtm", ".str", ".mdl", ".bmf", ".dat", ".dhdb"}
+NO_CRS_EXT = {".dxf", ".obj", ".dm", ".dtm", ".str", ".mdl", ".bmf", ".dat", ".dhdb", ".grd", ".gdb"}
+
+
+_ZONE_RE = None
+
+
+def epsg_from_name(text):
+    """'EPSG:nnnn' for the first UTM / MGA / AMG zone on WGS 84, GDA2020, GDA94, AGD66 or AGD84 named in
+    `text` (e.g. 'WGS 84 / UTM zone 55S', 'GDA94 / MGA zone 55'), else None."""
+    import re
+    global _ZONE_RE
+    if _ZONE_RE is None:
+        _ZONE_RE = re.compile(r"(WGS ?84|GDA2020|GDA94|AGD66|AGD84)\s*/\s*(?:UTM|MGA|AMG)\s*zone\s*(\d{1,2})\s*([NS]?)",
+                              re.I)
+    for m in _ZONE_RE.finditer(text or ""):
+        datum, zone, south = m.group(1).upper().replace(" ", ""), int(m.group(2)), m.group(3).upper() != "N"
+        if not 1 <= zone <= 60:
+            continue
+        if datum == "WGS84":
+            return f"EPSG:{(32700 if south else 32600) + zone}"
+        base = {"GDA94": 28300, "GDA2020": 7800, "AGD66": 20200, "AGD84": 20300}.get(datum)
+        if base and south:
+            return f"EPSG:{base + zone}"
+    return None
 
 
 def _qcrs(x):
@@ -80,7 +103,6 @@ def describe_extent(xyz):
 
 def _osr(crs):
     from osgeo import osr
-    from qgis.core import QgsCoordinateReferenceSystem
     s = osr.SpatialReference()
     s.ImportFromWkt(crs.toWkt(_wkt_gdal()))
     s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
@@ -307,7 +329,6 @@ def stamp_gpkg_crs(path, crs, tables=None):
     tables is None) straight into gpkg_spatial_ref_sys. Used where GDAL's own PROJ database is out of
     step and GDAL would store an 'unknown' CRS. Returns the tables changed."""
     import sqlite3
-    from qgis.core import Qgis, QgsCoordinateReferenceSystem
     c = _qcrs(crs)
     if c is None or ":" not in c.authid():
         return []

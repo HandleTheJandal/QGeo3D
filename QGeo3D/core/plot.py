@@ -8,8 +8,8 @@ import html
 import os
 import tempfile
 
-from qgis.core import (QgsLayoutExporter, QgsLayoutItemLabel, QgsLayoutItemPage, QgsLayoutItemPicture,
-                       QgsLayoutItemShape, QgsLayoutPoint, QgsLayoutSize, QgsPrintLayout, QgsProject, QgsUnitTypes)
+from qgis.core import (QgsLayoutExporter, QgsLayoutItemLabel, QgsLayoutItemPicture,
+                       QgsLayoutItemShape, QgsLayoutPoint, QgsLayoutSize, QgsPrintLayout, QgsProject)
 from qgis.PyQt.QtGui import QColor, QFont
 
 from .compat import enum

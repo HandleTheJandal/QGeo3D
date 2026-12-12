@@ -27,7 +27,10 @@ class CurveWidget(QWidget):
         self.unit = ""
 
     def setData(self, rows, unit):
-        self.pts = [(r["cutoff"], r.get("tonnes", 0.0), r.get("grade")) for r in rows if r["category"] == "All"]
+        from ..core.units import mass_word, tonnes_shown
+        self.massWord = mass_word().lower()          # tonnes, or US short tons
+        self.pts = [(r["cutoff"], tonnes_shown(r.get("tonnes", 0.0))[0], r.get("grade")) for r in rows
+                    if r["category"] == "All"]
         self.unit = unit
         self.update()
 
@@ -89,7 +92,7 @@ class CurveWidget(QWidget):
                 if v is not None:
                     p.drawEllipse(QPointF(X(c), Y(v)), 3, 3)
         p.setPen(QColor("#4f9bd9"))
-        p.drawText(QRectF(L + 6, T, 120, 14), int(Qt.AlignmentFlag.AlignLeft), "tonnes")
+        p.drawText(QRectF(L + 6, T, 120, 14), int(Qt.AlignmentFlag.AlignLeft), getattr(self, "massWord", "tonnes"))
         p.setPen(QColor("#f2c12e"))
         p.drawText(QRectF(L + w - 126, T, 120, 14), int(Qt.AlignmentFlag.AlignRight), f"grade ({self.unit})")
 
@@ -192,6 +195,10 @@ class ReportDialog(QDialog):
         w = bm.world(bm.xyz[base])
         if scope == "section":
             s = d.currentSection()
+            lv = d.levelSpec() if hasattr(d, "levelSpec") else None
+            if s is None and lv:                      # a horizontal section: the blocks whose centre is in the slab
+                inside = np.abs(np.asarray(w)[:, 2] - lv["rl"]) <= lv["width"] / 2.0
+                return base[inside], f"blocks in the {lv['width']:g} m level slab at {lv['rl']:,.1f} RL"
             if s is None:
                 raise ValueError("no section - draw one first")
             return base[R.inside_slab(w, s)], f"blocks in the {s.width:g} m section slab"
@@ -223,10 +230,12 @@ class ReportDialog(QDialog):
             return
         QApplication.restoreOverrideCursor()
         u = self.meta["grade_unit"]
+        from ..core.units import mass_word, tonnes_shown
+        self.tbl.setHorizontalHeaderItem(3, QTableWidgetItem(mass_word()))     # tonnes, or US short tons
         self.tbl.setRowCount(len(self.rows))
         for i, r in enumerate(self.rows):
             vals = [f"{r['cutoff']:g}", r["category"], f"{r['blocks']:,}",
-                    f"{r['tonnes']:,.0f}" if "tonnes" in r else "",
+                    f"{tonnes_shown(r['tonnes'])[0]:,.0f}" if "tonnes" in r else "",
                     f"{r['grade']:.3f}" if "grade" in r else "",
                     f"{r['metal']:,.0f} {r['metal_unit']}" if "metal" in r else "", f"{r['volume']:,.0f}"]
             for j, val in enumerate(vals):
@@ -245,9 +254,13 @@ class ReportDialog(QDialog):
             x.setEnabled(True)
 
     def _table(self):
-        head = ["cutoff", "category", "blocks", "tonnes", "grade", "metal", "metal_unit", "volume_m3"]
-        out = [[r.get("cutoff"), r.get("category"), r.get("blocks"), r.get("tonnes"), r.get("grade"), r.get("metal"),
-                r.get("metal_unit", ""), r.get("volume")] for r in self.rows]
+        from ..core.units import tonnage, SHORT_TON_T
+        st = tonnage()["mode"] in ("st", "tf")
+        head = ["cutoff", "category", "blocks", "tonnes"] + (["short_tons"] if st else []) + \
+            ["grade", "metal", "metal_unit", "volume_m3"]
+        out = [[r.get("cutoff"), r.get("category"), r.get("blocks"), r.get("tonnes")] +
+               ([r["tonnes"] / SHORT_TON_T if r.get("tonnes") is not None else None] if st else []) +
+               [r.get("grade"), r.get("metal"), r.get("metal_unit", ""), r.get("volume")] for r in self.rows]
         return head, out
 
     def copy(self):

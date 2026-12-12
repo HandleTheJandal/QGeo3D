@@ -81,10 +81,18 @@ class BmfFile:
             self.raw = f.read()
         if not self.raw.startswith(b"TBMS"):
             raise ValueError(f"Not a Vulcan block model (.bmf): {path}")
-        if len(self.raw) % PAGE:
-            raise ValueError("Unexpected .bmf layout (file size is not a whole number of 2056-byte pages)")
         self.version = self.raw[:8].rstrip(b"\0").decode("ascii", "replace")
-        self.meta = self._metadata()
+        older = ("This .bmf is block model format {v}; only TBMS2.0 (Vulcan 8 and later) can be read. Open it in "
+                 "a current Vulcan and save it again, or export it to Datamine .dm or CSV.").format(v=self.version)
+        if len(self.raw) % PAGE:
+            raise ValueError(older if self.version != "TBMS2.0" else
+                             "Unexpected .bmf layout (file size is not a whole number of 2056-byte pages)")
+        try:
+            self.meta = self._metadata()
+        except (ValueError, struct.error, IndexError, UnicodeDecodeError, AttributeError, KeyError):
+            if self.version != "TBMS2.0":
+                raise ValueError(older) from None
+            raise
         self.n = int(self.meta.get("n_blocks", 0))
         self.variables = {}
         for k, v in self.meta.items():

@@ -3,13 +3,12 @@
 the section plot PDF. Mixed into Q2T4Dock."""
 
 import contextlib
-import datetime
 import json
 import os
 
-from qgis.PyQt.QtCore import QSettings, Qt
+from qgis.PyQt.QtCore import QSettings, Qt, QTimer
 from qgis.PyQt.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                                 QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLineEdit, QListWidget,
+                                 QFormLayout, QInputDialog, QLineEdit, QListWidget,
                                  QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 from qgis.core import Qgis, QgsProject
 
@@ -28,6 +27,17 @@ class ToolsMixin:
         if t == "measureMode":
             if vt is not None and hasattr(vt, "aMeasure"):
                 vt._mirror(vt.aMeasure, bool(ev.get("active")))
+        elif t == "pathMeasureMode":
+            if vt is not None and hasattr(vt, "aPathMeasure"):
+                vt._mirror(vt.aPathMeasure, bool(ev.get("active")))
+        elif t == "pathMeasure":
+            r = ev.get("result") or {}
+            if (r.get("n") or 0) >= 2:
+                txt = (f"Path: {r.get('length', 0):.2f} m over {r['n']} points (horizontal "
+                       f"{r.get('horizontal', 0):.2f} m, ΔRL {r.get('dz', 0):+.2f} m)")
+                self.lastPathMeasure = dict(r, pts=ev.get("pts"))
+                QApplication.clipboard().setText(txt)
+                self.plugin._msg(txt + "  (copied)", Qgis.MessageLevel.Info, 6)
         elif t == "editMode":
             if vt is not None and hasattr(vt, "aEdit"):
                 vt._mirror(vt.aEdit, bool(ev.get("active")))
@@ -51,6 +61,8 @@ class ToolsMixin:
             self.editToolKey(ev.get("tool"))
         elif t in ("vertexMoved", "vertexDeleted"):
             self._applyVertexEdit(ev)
+        elif t == "stringMoved":
+            self._moveWhole(ev.get("ids") or [], ev.get("d") or [0, 0, 0])
         elif t in ("vertexInserted", "stringCut", "stringCopy"):
             self._applyStringTool(ev)
         elif t == "stringsSelected":
@@ -61,6 +73,8 @@ class ToolsMixin:
             self._deletePoints(ev.get("points") or [])
         elif t == "snapToggled":
             self._mirrorCheck(getattr(self, "cbSnapOn", None), ev.get("on"))
+            if vt is not None and hasattr(vt, "aSnap"):
+                vt._mirror(vt.aSnap, bool(ev.get("on")))
             cb = getattr(self, "cbSnapMode", None)
             if cb is not None and ev.get("mode") and cb.currentData() != ev["mode"]:
                 cb.blockSignals(True)
@@ -70,6 +84,8 @@ class ToolsMixin:
                 self._snapUi()
         elif t == "traceToggled":
             self._mirrorCheck(getattr(self, "cbTrace", None), ev.get("on"))
+            if vt is not None and hasattr(vt, "aTrace"):
+                vt._mirror(vt.aTrace, bool(ev.get("on")))
         elif t == "triMode":
             self._mirrorCheck(getattr(self, "bTri", None), ev.get("active"))
             if not ev.get("active"):
@@ -77,11 +93,21 @@ class ToolsMixin:
         elif t == "triangle":
             self._addTriangle(ev.get("pts"))
         elif t == "triDelMode":
-            self._mirrorCheck(getattr(self, "bTriDel", None), ev.get("active"))
-            if not ev.get("active"):
+            obj = ev.get("mode") == "object"
+            self._mirrorCheck(getattr(self, "bObjDel" if obj else "bTriDel", None), ev.get("active"))
+            if ev.get("active"):
+                self._mirrorCheck(getattr(self, "bTriDel" if obj else "bObjDel", None), False)
+            else:
                 self._validateEdited()
+        elif t == "objectDelete":
+            self._deleteObject(ev.get("id"))
         elif t == "triangleDelete":
             self._deleteTriangle(ev)
+        elif t == "trianglesDelete":
+            self._deleteTriangles(ev.get("tris") or [])
+        elif t == "trianglesSelected":
+            self._triSelCount = int(ev.get("n") or 0)
+            self._toolsSoon()
         elif t == "linkPick":
             self._linkPick(ev)
         elif t == "linkUndo":
@@ -112,14 +138,15 @@ class ToolsMixin:
         else:
             self.hook.js("window.Q2T4 && Q2T4.stopMeasure()")
 
-    def startQ2tMeasure(self, *_):
-        """Toolbar: Qgis2threejs's own measure (our Measure / dip tool is switched off first)."""
-        vt = self._vtb()
-        if vt is not None and hasattr(vt, "aMeasure") and vt.aMeasure.isChecked():
-            vt.aMeasure.setChecked(False)
-        self.hook.window(open_if_needed=True)
-        self.hook.inject()
-        self.hook.js("window.Q2T4 && Q2T4.startQ2tMeasure && Q2T4.startQ2tMeasure()")
+    def setPathMeasure(self, on):
+        """Toolbar: QGeo 3D's path measure (multi-point distance)."""
+        if on:
+            self.hook.window(open_if_needed=True)
+            self.hook.inject()
+            self.hook.js(f"window.Q2T4 && Q2T4.setSnap({json.dumps(self._snapOpts())})")
+            self.hook.js("window.Q2T4 && Q2T4.startPathMeasure()")
+        else:
+            self.hook.js("window.Q2T4 && Q2T4.stopPathMeasure()")
 
     # ------------------------------------------------------------ editing
     def setEditVertices(self, on, mode="move"):
@@ -128,7 +155,11 @@ class ToolsMixin:
             return
         items = self._editItems()
         if not items:
-            self.plugin._msg("Nothing to edit: digitise strings, or select a wireframe in Objects first.",
+            act = self.activeEdit() if hasattr(self, "activeEdit") else "store"
+            el = self._editLayerObj()
+            self.plugin._msg("Nothing to edit: no active layer - switch on the pencil of the layer to edit." if act is None
+                             else f"Nothing to edit: the active layer ({el.name()}) has nothing in it yet." if el is not None
+                             else "Nothing to edit: digitise strings, or select a wireframe in Objects first.",
                              Qgis.MessageLevel.Warning, 8)
             vt = self._vtb()
             if vt is not None and hasattr(vt, "aEdit"):
@@ -136,7 +167,11 @@ class ToolsMixin:
             self._syncToolButtons(None)
             return
         self.hook.js(f"Q2T4.setSnap({json.dumps(self._snapOpts())})")
-        self.hook.js(f"Q2T4.startEdit({json.dumps({'items': items, 'mode': mode})}); Q2T4.setEditMode({json.dumps(mode)})")
+        spec = {'items': items, 'mode': mode}
+        pk = getattr(self, "_pickTarget", None)
+        if pk:                                           # (the view may have been reloaded)
+            self.hook.js(f"window.Q2T4 && Q2T4.setPickTarget && Q2T4.setPickTarget({json.dumps(pk)})")
+        self.hook.js(f"Q2T4.startEdit({json.dumps(spec)}); Q2T4.setEditMode({json.dumps(mode)})")
         self._editMode = mode
         self._syncToolButtons(mode)
         vt = self._vtb()
@@ -151,22 +186,271 @@ class ToolsMixin:
         fn = self._fidNo()
         return [it for it in E.string_items(self.store) if fn.get(int(it["id"][2:])) not in hidden]
 
+    def _editLayerUsable(self):
+        """The GeoPackage layer picked in the layer list, when it has something to edit (an empty one is passed
+        over: the tools then work on the strings shown, as when nothing is picked)."""
+        el = self._editLayerObj()
+        if el is None:
+            return None
+        try:
+            return el if el.featureCount() != 0 else None
+        except Exception:
+            return el
+
     def _editItems(self):
         from ..core import editing as E
+        el = self._editLayerObj()
+        if el is not None:                               # the active layer is a GeoPackage layer: its features only
+            return self._pointItems()
+        # what the tools work on follows the row picked in the layer list: a wireframe -> its corners, strings ->
+        # strings; a hidden wireframe is never edited
+        pk = getattr(self, "_pickTarget", None) or {"pick": "all"}
         items = []
-        try:
-            self.ensureStore()
-            items += self._visibleStringItems()
-        except Exception as e:
-            log(f"Edit: strings not available: {e}")
-        sel = []
-        for it in (self.lstWf.selectedItems() if hasattr(self, "lstWf") else []):
+        if pk.get("pick") != "triangles":
+            try:
+                self.ensureStore(create=False)          # editing a wireframe adds no strings table
+                items += self._visibleStringItems()
+            except Exception as e:
+                log(f"Edit: strings not available: {e}")
+        if pk.get("pick") == "strings":
+            return items
+        sel = [pk["mesh"]] if pk.get("pick") == "triangles" and pk.get("mesh") else []
+        for it in (self.lstWf.selectedItems() if hasattr(self, "lstWf") and not sel else []):
             d = it.data(Qt.ItemDataRole.UserRole)
             if isinstance(d, (tuple, list)) and d[0] == "mesh" and not str(d[1]).startswith("bm:"):
                 sel.append(d[1])
+        sel = [m for m in sel if m in self.hook.meshes and m not in self.hook.hiddenMeshes and not self._meshReadOnly(m)]
         if sel:
             items += E.mesh_items(self.hook, sel)
         return items
+
+    # ------------------------------------------------------------ which tools can work now
+    # A tool with nothing to act on is greyed out (with the reason in its tooltip) rather than letting a click
+    # end in "Nothing to edit": the string tools need strings shown in 3D; Move / Edit vertices also work on a
+    # wireframe selected in the layer list; Link selected needs two strings selected; Delete triangles needs a
+    # wireframe in the view. A tool that is on stays clickable, so it can always be switched off.
+    WHY_STRINGS = ("Greyed out: there are no strings to work on - none are shown in 3D (the strings file is empty, "
+                   "can't be opened, or its strings are hidden). Digitise or import strings, or show them.")
+    WHY_MOVE = ("Greyed out: nothing to move - pick a wireframe or a GeoPackage layer in the layer list (other "
+                "QGIS layers can't be edited here), or show strings.")
+    WHY_LINK = "Greyed out: select at least two strings in the list to link them."
+    WHY_TRIDEL = "Greyed out: there is no wireframe in the 3D view."
+    WHY_LAYER = "Greyed out: not for this kind of layer (Cut and Close work on lines)."
+    WHY_POINTS = "Greyed out: a point layer has no lines to work on - Digitise adds points, Move / Select edit them."
+    WHY_LOCKED = ("Greyed out: the layer picked in the layer list is not being edited. Switch editing on (the pencil: "
+                  "Toggle Editing in QGIS, or right-click it ▸ Editable). Read-only imports can't be edited.")
+    WHY_STR_LOCKED = ("Greyed out: the strings layer is not being edited. Switch editing on (the pencil: Toggle "
+                      "Editing in QGIS, or right-click the strings file ▸ Editable) - Digitise switches it on itself.")
+    WHY_NO_ACTIVE = ("Greyed out: there is no active layer. Switch on the pencil of the layer to edit (right-click it ▸ "
+                     "Editable, or Toggle Editing in QGIS) - or pick the row of a layer whose pencil is on. The edit "
+                     "tools change the active layer only.")
+    WHY_EMPTY = ("Greyed out: the active layer ({name}) has nothing in it yet - digitise into it first, or make "
+                 "another layer active (pick the row of a layer whose pencil is on).")
+    WHY_WF_LOCKED = ("Greyed out: no wireframe can be edited now. Wireframes saved in the strings file are edited with it: "
+                     "switch on its pencil (right-click the strings file ▸ Editable) so it is the active layer. A "
+                     "wireframe kept as a QGIS layer: switch on that layer's pencil.")
+    WHY_NO_TRISEL = "Greyed out: no triangles are selected - pick them with Select first (Shift+click adds)."
+    WHY_RO_WF = ("Greyed out: the wireframe picked is a read-only import (read from its file). Right-click it ▸ Save "
+                 "as / Add to a GeoPackage… to edit it.")
+
+    def _storeLocked(self):
+        from ..core import lock
+        lyr = getattr(self.store, "layer", None)
+        return lyr is not None and lock.is_locked(lyr)
+
+    def _meshEditable(self, mid):
+        """A wireframe may be changed now: a saved one when the strings file it is kept with is being edited and
+        is the active layer; one kept as a QGIS layer when that layer is (pencil on, active); pending / preview
+        triangles always; imports never."""
+        mid = str(mid)
+        if mid.startswith("bm:"):
+            return False
+        if mid.startswith(("manual", "linking")):
+            return True
+        act = self.activeEdit() if hasattr(self, "activeEdit") else None
+        from . import hostedwf
+        p = hostedwf.parse(mid)
+        if p is not None:
+            from ..core import lock
+            ml = QgsProject.instance().mapLayer(p[0])
+            return ml is not None and not lock.is_locked(ml) and act == p[0]
+        if mid.startswith("built"):
+            return act == "store" and not self._storeLocked()
+        return False
+
+    def _editableMeshes(self):
+        return [k for k in self.hook.meshes if k not in ("linking",) and k not in self.hook.hiddenMeshes
+                and self._meshEditable(k)]
+
+    def _refuseMesh(self, mid):
+        """True (and says why) when wireframe mid can't be changed now."""
+        if mid is None or getattr(self, "_gateBypass", False) or self._meshEditable(mid):
+            return False
+        m = self.hook.meshes.get(mid)
+        self.plugin._msg(f"{m.name if m is not None else mid} isn't being edited - nothing changed. "
+                         + self.WHY_WF_LOCKED.replace("Greyed out: no wireframe can be edited now. ", ""),
+                         Qgis.MessageLevel.Warning, 10)
+        return True
+
+    def _meshReadOnly(self, mid):
+        """An imported wireframe (read from its file each time, never written): not edited. A wireframe kept as a
+        QGIS layer follows that layer's lock."""
+        from . import hostedwf
+        p = hostedwf.parse(mid)
+        if p is not None:
+            from ..core import lock
+            ml = QgsProject.instance().mapLayer(p[0])
+            return ml is None or lock.is_locked(ml)
+        info = getattr(self, "imports", {}).get(mid) or {}
+        return info.get("kind") == "mesh" and not str(mid).startswith(("built", "manual", "linking"))
+
+    def _toolsSoon(self, *_):
+        """Work out which edit tools can be used, once the current change has settled."""
+        t = self.__dict__.get("_toolsTimer")
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(0)
+            t.timeout.connect(self._updateToolAvailability)
+            self._toolsTimer = t
+        t.start()
+
+    def _stringsShown(self):
+        """At least one string of the strings file is shown in 3D."""
+        from qgis.core import QgsFeatureRequest
+        lyr = getattr(self.store, "layer", None)
+        if lyr is None or "strings" in self.hook.hiddenOverlays:
+            return False
+        try:
+            if lyr.featureCount() <= 0:
+                return False
+            hidden = self.hiddenStrings()
+            if not hidden:
+                return True
+            from ..core.compat import enum
+            req = QgsFeatureRequest().setFlags(enum("Qgis.FeatureRequestFlag.NoGeometry",
+                                                    "QgsFeatureRequest.Flag.NoGeometry", "QgsFeatureRequest.NoGeometry"))
+            return any(f["string_no"] not in hidden for f in lyr.getFeatures(req))
+        except (RuntimeError, KeyError):
+            return False
+
+    def _wireframeSelected(self):
+        for it in (self.lstWf.selectedItems() if hasattr(self, "lstWf") else []):
+            d = it.data(Qt.ItemDataRole.UserRole)
+            if isinstance(d, (tuple, list)) and d[0] == "mesh" and not str(d[1]).startswith("bm:") \
+                    and d[1] in self.hook.meshes and d[1] not in self.hook.hiddenMeshes and not self._meshReadOnly(d[1]):
+                return True
+        pk = getattr(self, "_pickTarget", None) or {}
+        return pk.get("pick") == "triangles" and pk.get("mesh") in self.hook.meshes \
+            and pk.get("mesh") not in self.hook.hiddenMeshes and not self._meshReadOnly(pk.get("mesh"))
+
+    def _wireframeShown(self):
+        return any(not str(k).startswith("bm:") and k not in ("linking",) and k not in self.hook.hiddenMeshes
+                   for k in self.hook.meshes)
+
+    @staticmethod
+    def _setAvailable(b, ok, why):
+        """Enable / grey out a button or toolbar action; the reason goes at the top of its tooltip."""
+        if b is None:
+            return
+        try:
+            base = b.property("qgeoTip")
+            if base is None:
+                base = b.toolTip()
+                b.setProperty("qgeoTip", base)
+            on = bool(ok) or (b.isCheckable() and b.isChecked())
+            b.setEnabled(on)
+            b.setToolTip(base if on else f"{why}\n\n{base}")
+        except RuntimeError:                 # deleted with its window
+            pass
+
+    def _updateToolAvailability(self):
+        try:
+            strs, wsel, wany = self._stringsShown(), self._wireframeSelected(), self._wireframeShown()
+            why_str = self.WHY_STRINGS
+            if strs and self._storeLocked():
+                strs = False                             # the strings layer is not in QGIS edit mode
+                why_str = self.WHY_STR_LOCKED
+            nsel = len(self.selectedStringNos()) if strs else 0
+        except Exception as e:
+            log(f"Edit tools: {e}")
+            return
+        el = self._editLayerObj()                        # the active layer, when it is a GeoPackage layer
+        pk = getattr(self, "_pickTarget", None) or {}
+        act = self.activeEdit() if hasattr(self, "activeEdit") else "store"
+        why_all = None
+        if act is None:
+            why_all = self.WHY_NO_ACTIVE                 # nothing is the active layer: nothing is changed
+        elif el is not None and el.featureCount() == 0:
+            why_all = self.WHY_EMPTY.format(name=el.name())
+        elif pk.get("pick") == "triangles" and self._meshReadOnly(pk.get("mesh")):
+            why_all = self.WHY_RO_WF
+        if why_all:
+            bs = list(getattr(self, "strToolButtons", {}).values()) + [getattr(self, n, None) for n in (
+                "bStrClose", "bLink", "bLinkPick", "bCap", "bTri", "bTriDel", "bObjDel", "bSelDel")]
+            vt = self._vtb()
+            if vt is not None:
+                bs += [getattr(vt, "aEdit", None), getattr(vt, "aLink", None)]
+            for b in bs:
+                self._setAvailable(b, False, why_all)
+            return
+        if el is not None:                               # a GeoPackage layer picked: the tools work on it
+            kind = el.geometryType()
+            pts, line = kind == Qgis.GeometryType.Point, kind == Qgis.GeometryType.Line
+            nl = len(getattr(self, "_layerSel", []) or [])
+            ok = {"move": True, "select": True, "insert": not pts, "cut": line, "copy": not pts}
+            rules = [(b, ok.get(m, False), self.WHY_POINTS if pts else self.WHY_LAYER)
+                     for m, b in getattr(self, "strToolButtons", {}).items()]
+            rules += [(getattr(self, "bStrClose", None), line, self.WHY_LAYER),
+                      (getattr(self, "bLink", None), not pts and nl >= 2, self.WHY_LINK),
+                      (getattr(self, "bLinkPick", None), not pts, self.WHY_POINTS),
+                      (getattr(self, "bCap", None), not pts, self.WHY_POINTS),
+                      ] + self._wfDeleteRules()
+            vt = self._vtb()
+            if vt is not None:
+                rules += [(getattr(vt, "aEdit", None), True, ""),
+                          (getattr(vt, "aLink", None), not pts and nl >= 2, self.WHY_LINK)]
+            for b, ok, why in rules:
+                self._setAvailable(b, ok, why)
+            return
+        rules = [(b, strs or (m == "move" and wsel) or (m == "select" and wany),     # Select picks triangles too
+                  self.WHY_MOVE if m == "move" else why_str)
+                 for m, b in getattr(self, "strToolButtons", {}).items()]
+        rules += [(getattr(self, "bStrClose", None), strs, why_str),
+                  (getattr(self, "bLink", None), nsel >= 2, self.WHY_LINK),
+                  (getattr(self, "bLinkPick", None), strs, why_str),
+                  (getattr(self, "bCap", None), strs, why_str),
+                  ] + self._wfDeleteRules()
+        vt = self._vtb()
+        if vt is not None:
+            rules += [(getattr(vt, "aEdit", None), strs or wsel, self.WHY_MOVE),
+                      (getattr(vt, "aLink", None), nsel >= 2, self.WHY_LINK)]
+        for b, ok, why in rules:
+            self._setAvailable(b, ok, why)
+
+    def _wfDeleteRules(self):
+        """Add / delete triangles, delete object, delete selected: only on wireframes that can be edited."""
+        ed = bool(self._editableMeshes())
+        tgt = self.wfTarget() if hasattr(self, "wfTarget") else None
+        add_ok = (tgt is None and getattr(self.store, "layer", None) is not None and not self._storeLocked()
+                  and self.activeEdit() == "store") or (tgt is not None and self._meshEditable(tgt))
+        return [(getattr(self, "bTri", None), add_ok, self.WHY_WF_LOCKED),
+                (getattr(self, "bTriDel", None), ed, self.WHY_WF_LOCKED if self._wireframeShown() else self.WHY_TRIDEL),
+                (getattr(self, "bObjDel", None), ed, self.WHY_WF_LOCKED if self._wireframeShown() else self.WHY_TRIDEL),
+                (getattr(self, "bSelDel", None), ed and int(getattr(self, "_triSelCount", 0) or 0) > 0,
+                 self.WHY_NO_TRISEL if ed else self.WHY_WF_LOCKED)]
+
+    def _hookToolAvailability(self):
+        """Recheck the edit tools whenever what they could work on changes."""
+        self.store.changed.connect(self._toolsSoon)
+        for lst in (getattr(self, "lstWf", None), getattr(self, "lstStrings", None)):
+            if lst is not None:
+                lst.itemSelectionChanged.connect(self._toolsSoon)
+        for b in list(getattr(self, "strToolButtons", {}).values()) + \
+                [getattr(self, n, None) for n in ("bLinkPick", "bCap", "bTri", "bTriDel", "bObjDel")]:
+            if b is not None and b.isCheckable():
+                b.toggled.connect(self._toolsSoon)        # a tool switched off may now grey out
+        self._toolsSoon()
 
     # ------------------------------------------------------------ string tools
     def setStringTool(self, mode, sender=None):
@@ -182,13 +466,12 @@ class ToolsMixin:
             self.hook.js("window.Q2T4 && Q2T4.stopEdit()")
             return
         if self.hook.js("!!(window.Q2T4 && Q2T4.edit && Q2T4.edit.active)", wait=True):
-            self.hook.js(f"Q2T4.setEditMode({json.dumps(mode)})")
+            self.hook.js(f"Q2T4.setEditMode({json.dumps(mode)})")      # (the 3D selection stays as it is)
             self._editMode = mode
             self._syncToolButtons(mode)
         else:
             self.setEditVertices(True, mode)
-        if mode == "select":
-            self._listSelectionTo3D()
+            self._listSelectionTo3D()                   # starting: the strings selected in the list
 
     # ------------------------------------------------------------ selecting strings
     def _fidNo(self):
@@ -200,6 +483,14 @@ class ToolsMixin:
 
     def _stringsSelected(self, ids):
         """3D selection -> the Wireframing list and the QGIS strings layer."""
+        el = self._editLayerObj()
+        if el is not None and (not ids or any(str(i)[:2] in ("p:", "g:") for i in ids)):
+            # GeoPackage features picked: QGIS selects them too
+            fids = {int(str(i)[2:].split(":")[0]) for i in ids if str(i)[:2] in ("p:", "g:")}
+            self._layerSel = sorted(fids)
+            el.selectByIds(list(fids))
+            self._toolsSoon()
+            return
         fids = [int(i[2:]) for i in ids if str(i).startswith("s:")]
         fn = self._fidNo()
         nos = {fn.get(f) for f in fids}
@@ -225,13 +516,41 @@ class ToolsMixin:
                 lyr.selectByIds(fids)
         finally:
             self._selSync = False
+        rows = getattr(self.plugin, "objRows", None)         # the same selection in the 3D window's layer list
+        if rows is not None:
+            rows.selectFromList()
         n = len(fids)
         self.plugin.iface.statusBarIface().showMessage(f"{n} string(s) selected" if n else "No strings selected", 3000)
+
+    def unselectAll(self):
+        """'Unselect all': nothing selected in the 3D view (strings, triangles), the Wireframing list and QGIS."""
+        self.hook.js("window.Q2T4 && Q2T4.setSelectedStrings([]); window.Q2T4 && Q2T4.clearTriSel && Q2T4.clearTriSel()")
+        el = self._editLayerObj()
+        if el is not None:
+            el.removeSelection()
+            self._layerSel = []
+        lst = getattr(self, "lstStrings", None)
+        if lst is not None:
+            lst.blockSignals(True)
+            for i in range(lst.count()):
+                it = lst.item(i)
+                if isinstance(it.data(Qt.ItemDataRole.UserRole), int):
+                    it.setSelected(False)
+            lst.blockSignals(False)
+        lyr = getattr(self.store, "layer", None)
+        if lyr is not None:
+            lyr.removeSelection()
+        rows = getattr(self.plugin, "objRows", None)
+        if rows is not None:
+            rows.selectFromList()
+        self._toolsSoon()
 
     def _listSelectionTo3D(self):
         if getattr(self, "_selSync", False):
             return
-        nos = set(self.selectedStringNos())
+        # strings picked one by one in the list - a picked layer row (all its strings) is not a 3D selection, or the
+        # first Move / Copy would take every string of that layer
+        nos = {d for d in (self._key(it) for it in self.lstStrings.selectedItems()) if isinstance(d, int)}
         ids = [f"s:{fid}" for fid, no in self._fidNo().items() if no in nos]
         self.hook.js(f"window.Q2T4 && Q2T4.setSelectedStrings && Q2T4.setSelectedStrings({json.dumps(ids)})")
         lyr = getattr(self.store, "layer", None)
@@ -240,7 +559,28 @@ class ToolsMixin:
 
     def _deleteStrings(self, ids):
         from qgis.PyQt.QtWidgets import QMessageBox
+        from qgis.core import QgsFeature
         from ..core.q2thook import is_protected
+        el = self._editLayerObj()
+        lf = sorted({int(str(i)[2:].split(":")[0]) for i in ids if str(i)[:2] in ("p:", "g:")})
+        if el is not None and lf:                        # GeoPackage features, as strings are deleted
+            if QMessageBox.question(self, "Delete features", f"Delete {len(lf)} selected feature(s) from "
+                                    f"{el.name()}?") != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                feats = [QgsFeature(el.getFeature(f)) for f in lf]
+                self._ptWrite(el, delete=lf)
+                for f in feats:
+                    self._pushTriUndo(("point", el.id(), "delete", f))
+            except Exception as e:
+                self.plugin._msg(f"Not deleted: {e}", Qgis.MessageLevel.Critical, 8)
+                return
+            self._layerSel = []
+            self.hook.js("window.Q2T4 && Q2T4.setSelectedStrings([])")
+            self._refreshEditItems()
+            self.plugin._msg(f"{len(lf)} feature(s) deleted from {el.name()} (Ctrl+Z brings them back)",
+                             Qgis.MessageLevel.Info, 5)
+            return
         fids = [int(i[2:]) for i in ids if str(i).startswith("s:")]
         lyr = getattr(self.store, "layer", None)
         if not fids or lyr is None:
@@ -268,6 +608,9 @@ class ToolsMixin:
 
     def closeSelectedStrings(self):
         from ..core import editing as E
+        if self._editLayerObj() is not None:
+            self._geomClose()
+            return
         fids = self._selectedFids()
         if not fids:
             self.plugin._msg("Select the open strings to close first (Select tool, or the Wireframing list).",
@@ -313,7 +656,6 @@ class ToolsMixin:
         self._sendTraceItems()
 
     def _sendTraceItems(self):
-        from ..core import editing as E
         try:
             items = self._visibleStringItems()
         except Exception:
@@ -323,6 +665,15 @@ class ToolsMixin:
     def _applyStringTool(self, ev):
         from ..core import editing as E
         oid = str(ev.get("id"))
+        if oid.startswith("g:"):                        # a GeoPackage line / polygon
+            if ev["type"] == "vertexInserted":
+                self._geomVertexEdit(oid, "insert", int(ev["seg"]), ev["p"])
+            elif ev["type"] == "stringCut":
+                self._geomCut(oid, ev.get("i"), ev.get("seg"), ev.get("p"))
+            elif ev["type"] == "stringCopy":
+                for gid in [i for i in (ev.get("ids") or [oid]) if str(i).startswith("g:")]:
+                    self._geomCopy(gid)                  # (the selected ones, when the clicked one is selected)
+            return
         if not oid.startswith("s:"):
             return
         fid = int(oid[2:])
@@ -349,8 +700,27 @@ class ToolsMixin:
                     return
                 self._copyOffset = txt
                 lay = self.activeLayer()
-                no = E.copy_string(self.store, fid, off, layer=lay)
-                self.plugin._msg(f"Copied as string {no} into layer '{lay}'", Qgis.MessageLevel.Info, 4)
+                fids = [int(str(i)[2:]) for i in (ev.get("ids") or [oid]) if str(i).startswith("s:")]
+                before = self._strSnapshot()
+                self._strRestoring = True                # all the copies are one undo step
+                nos = []
+                try:
+                    for f_ in fids:
+                        nos.append(E.copy_string(self.store, f_, off, layer=lay))
+                finally:
+                    self._strRestoring = False
+                    self._strLast = self._strSnapshot()
+                if before is not None and nos:
+                    self._pushTriUndo(("strings", before))
+                self.plugin._msg((f"Copied as string {nos[0]}" if len(nos) == 1 else
+                                  f"{len(nos)} strings copied (strings {', '.join(str(n) for n in nos)})")
+                                 + f" into layer '{lay}' - they are selected now", Qgis.MessageLevel.Info, 5)
+                fn = {v: k for k, v in self._fidNo().items()}     # the copies become the selection (Move takes them)
+                ids = [f"s:{fn[n]}" for n in nos if n in fn]
+                self._refreshEditItems()
+                self.hook.js(f"window.Q2T4 && Q2T4.setSelectedStrings({json.dumps(ids)})")
+                self._stringsSelected(ids)
+                return
         except Exception as e:
             self.plugin._msg(f"String not changed: {e}", Qgis.MessageLevel.Critical, 8)
         self._refreshEditItems()
@@ -358,7 +728,8 @@ class ToolsMixin:
     # ------------------------------------------------------------ link strings one by one
     def setLinkPick(self, on):
         if on:
-            self.ensureStore()
+            if self._editLayerObj() is None:
+                self.ensureStore()
             self._linkChain = []
             self._linkTarget = self.wfTarget()
             self.setStringTool("link")
@@ -380,9 +751,12 @@ class ToolsMixin:
         if getattr(self, "_linkChain", None) is None:
             return
         oid = str(ev.get("id"))
-        if not oid.startswith("s:"):
+        if oid.startswith("g:") and self._editLayerObj() is not None:
+            no = ("g", oid)                              # a GeoPackage line / ring
+        elif not oid.startswith("s:"):
             return
-        no = self._fidNo().get(int(oid[2:]))
+        else:
+            no = self._fidNo().get(int(oid[2:]))
         if no is None:
             return
         if self._linkChain and self._linkChain[-1] == no:
@@ -399,32 +773,62 @@ class ToolsMixin:
             self._linkChain.pop()
             self._linkPreview()
 
+    def _buildNotes(self, m):
+        """Warn about what a build could not make clean (crossing triangles)."""
+        notes = getattr(m, "build_notes", None)
+        if notes:
+            self.plugin._msg(f"{m.name}: " + "; ".join(notes) + ". Validate marks them.", Qgis.MessageLevel.Warning, 15)
+        info = getattr(m, "build_info", None)
+        if info:
+            self.plugin._msg(f"{m.name}: " + "; ".join(info) + ".", Qgis.MessageLevel.Info, 12)
+
     def _linkMesh(self, chain, name="linking"):
         from ..core import wireframing
         from ..core.strings import string_records
-        recs = {r[0]: r for r in string_records(self.store)}
-        ch = [recs[n] for n in chain if n in recs]
-        return wireframing.link_chain([r[2] for r in ch], [r[3] for r in ch], cap=False, name=name)
+        recs = {r[0]: r for r in string_records(self.store)} if getattr(self.store, "layer", None) is not None else {}
+        pts, closed = [], []
+        for n in chain:
+            if isinstance(n, tuple):                     # a GeoPackage line / ring
+                got = self._gPts(n[1])
+                if got is None:
+                    continue
+                pts.append(got[0])
+                closed.append(got[1])
+            elif n in recs:
+                pts.append(recs[n][2])
+                closed.append(recs[n][3])
+        # open strings of the strings file whose points sit on these outlines' vertices are tie lines
+        chosen = {n for n in chain if not isinstance(n, tuple)}
+        ties = [r[2] for no, r in recs.items() if not r[3] and no not in chosen and len(r[2]) >= 2]
+        labels = [self._chainLabel(n) for n in chain]
+        return wireframing.link_chain(pts, closed, cap=False, name=name, tie_lines=ties, labels=labels)
+
+    @staticmethod
+    def _chainLabel(n):
+        return f"#{n[1].split(':')[1]}" if isinstance(n, tuple) else str(n)
 
     def _linkPreview(self):
         chain = self._linkChain or []
         nf = {v: k for k, v in self._fidNo().items()}
-        self.hook.js(f"window.Q2T4 && Q2T4.setSelectedStrings({json.dumps([f's:{nf[n]}' for n in chain if n in nf])})")
+        ids = [n[1] if isinstance(n, tuple) else f's:{nf[n]}' for n in chain if isinstance(n, tuple) or n in nf]
+        self.hook.js(f"window.Q2T4 && Q2T4.setSelectedStrings({json.dumps(ids)})")
         if len(chain) < 2:
             if "linking" in self.hook.meshes:
                 self.hook.removeMesh("linking")
-            self.lblWf.setText(f"String {chain[0]} picked - click the next one" if chain else
+            self.lblWf.setText(f"String {self._chainLabel(chain[0])} picked - click the next one" if chain else
                                "Click the strings in the 3D view in linking order")
             return True
         try:
             m = self._linkMesh(chain)
         except Exception as e:
-            self.plugin._msg(f"Can't link string {chain[-1]}: {e}", Qgis.MessageLevel.Warning, 8)
+            self.plugin._msg(f"Can't link string {self._chainLabel(chain[-1])}: {e}", Qgis.MessageLevel.Warning, 8)
             return False
         self.hook.addMesh(m, color="#f0a030", opacity=0.6, mid="linking", zoom=False)
         st = m.stats()
-        self.lblWf.setText(" → ".join(str(n) for n in chain) + f" · {st['triangles']} triangles"
-                           + (" · closed" if st.get("closed") else "") + " · Enter / Esc finishes")
+        warn = getattr(m, "build_notes", None)
+        self.lblWf.setText(" → ".join(self._chainLabel(n) for n in chain) + f" · {st['triangles']} triangles"
+                           + (" · closed" if st.get("closed") else "")
+                           + (" · ⚠ crossing triangles" if warn else "") + " · Enter / Esc finishes")
         return True
 
     def _linkFinish(self):
@@ -438,11 +842,12 @@ class ToolsMixin:
         if len(chain) < 2:
             self.lblWf.setText("")
             return
-        sg = self.spSG.value()
+        sg = self._metricSG()
         try:
             tgt = getattr(self, "_linkTarget", None)
             if tgt is not None and tgt in self.hook.meshes:
                 m = self._linkMesh(chain)
+                self._buildNotes(m)
                 V = m.vertices
                 self.mergeTriangles(tgt, [[V[a], V[b], V[c]] for a, b, c in m.triangles], "strings linked into it")
                 getattr(self, "_editedWfs", set()).discard(tgt)
@@ -454,13 +859,19 @@ class ToolsMixin:
                 self.lblWf.setText("Linking discarded")
                 return
             m = self._linkMesh(chain, name=name)
+            self._buildNotes(m)
             st = m.stats()
             disk = copy.copy(m)
-            disk.vertices = self.store.to_layer_crs(m.vertices)
-            wf_no = save_wireframe(self.wireframeGpkg(), disk, name, list(chain), sg, st,
-                                   crs=self.store.layer.crs() if self.store.layer is not None else None)
+            wfp = self.wireframeGpkg()
+            if not wfp:
+                raise ValueError("no wireframes file - choose one under Wireframing ▸ Saved in")
+            if self.store.layer is not None:
+                disk.vertices = self.store.to_layer_crs(m.vertices)
+            wf_no = save_wireframe(wfp, disk, name, [n for n in chain if not isinstance(n, tuple)], sg, st,
+                                   crs=self.store.layer.crs() if self.store.layer is not None else self.projectCrs())
             m.name = f"{name} #{wf_no}"
             self.hook.addMesh(m, color="#e0503c", opacity=0.75, mid=f"built{wf_no}", zoom=False)
+            self._hostedOwnLoaded(f"built{wf_no}")
         except Exception as e:
             self.plugin._msg(f"Wireframing failed: {e}", Qgis.MessageLevel.Critical, 10)
             return
@@ -471,7 +882,8 @@ class ToolsMixin:
         if on:
             if getattr(self, "_linkChain", None) is not None:
                 self._linkFinish()
-            self.ensureStore()
+            if self._editLayerObj() is None:
+                self.ensureStore()
             self.setStringTool("cap")
             if not self.hook.js("!!(window.Q2T4 && Q2T4.edit && Q2T4.edit.active)", wait=True):
                 self._mirrorCheck(self.bCap, False)
@@ -502,19 +914,26 @@ class ToolsMixin:
         return built[-1] if built else best[-1]
 
     def _capPick(self, ev):
-        """Close the end of a wireframe at a closed outline. Tie lines (2-point strings) drawn across the
-        outline between two of its vertices become edges of the cap. An existing cap on that outline is
+        """Close the end of a wireframe at a closed outline. Tie lines (any open string) with a step across the
+        outline between two of its vertices make those steps edges of the cap. An existing cap on that outline is
         replaced, so an end can be redone."""
         import numpy as np
         from ..core import wireframing, editing as E
         from ..core.mesh import Mesh
         from ..core.strings import string_records
         oid = str(ev.get("id"))
-        if not oid.startswith("s:"):
+        recs = string_records(self.store) if getattr(self.store, "layer", None) is not None else []
+        if oid.startswith("g:") and self._editLayerObj() is not None:      # a GeoPackage ring / closed line
+            got = self._gPts(oid)
+            if got is None:
+                return
+            no = self._chainLabel(("g", oid))
+            rec = (no, "", got[0], got[1])
+        elif not oid.startswith("s:"):
             return
-        no = self._fidNo().get(int(oid[2:]))
-        recs = string_records(self.store)
-        rec = {r[0]: r for r in recs}.get(no)
+        else:
+            no = self._fidNo().get(int(oid[2:]))
+            rec = {r[0]: r for r in recs}.get(no)
         if rec is None:
             return
         if not rec[3]:
@@ -532,28 +951,24 @@ class ToolsMixin:
         span = float(np.ptp(ring, axis=0).max()) or 1.0
         tol = max(0.02, 0.001 * span)
         chords, off_vertex = [], 0
-        for r in recs:
-            if r[3] or len(r[2]) != 2:
+        for r in recs:                         # tie lines of any length: each step between two of its vertices
+            if r[3] or len(r[2]) < 2:
                 continue
-            ends = []
+            hits = []
             for p in np.asarray(r[2], float):
                 dv = np.linalg.norm(ring - p, axis=1)
                 k = int(np.argmin(dv))
                 if dv[k] <= tol:
-                    ends.append(k)
+                    hits.append(k)
                 else:
                     seg = min(np.linalg.norm(np.cross(ring[(q + 1) % n] - ring[q], ring[q] - p)) /
                               (np.linalg.norm(ring[(q + 1) % n] - ring[q]) or 1e-300) for q in range(n))
-                    if seg <= tol:
+                    if seg <= tol and len(r[2]) == 2:
                         off_vertex += 1
-            if len(ends) == 2 and ends[0] != ends[1] and (ends[1] - ends[0]) % n not in (1, n - 1):
-                chords.append((ends[0], ends[1]))
-        try:
-            tri, used, skipped = wireframing.cap_with_chords(ring, chords)
-        except ValueError as e:
-            self.plugin._msg(f"String {no} can't be capped: {e}", Qgis.MessageLevel.Warning, 6)
-            return
-        cap = [[ring[a], ring[b], ring[c]] for a, b, c in tri]
+                    hits.append(None)
+            for e0, e1 in zip(hits[:-1], hits[1:]):
+                if e0 is not None and e1 is not None and e0 != e1 and (e1 - e0) % n not in (1, n - 1):
+                    chords.append((e0, e1))
         m = self.hook.meshes[mid]
         V0 = np.asarray(m.vertices, float)
         T0 = np.asarray(m.triangles, np.int64).reshape(-1, 3)
@@ -565,6 +980,16 @@ class ToolsMixin:
             if d[k] <= 0.005:
                 on[k] = True
         keep = ~on[T0].all(axis=1) if len(T0) else np.zeros(0, bool)
+        walls = T0[keep]
+        touch = walls[on[walls].any(axis=1)] if len(walls) else walls       # the walls running away from it
+        far = [i for i in np.unique(touch) if not on[i]] if len(touch) else []
+        toward = V0[far].mean(axis=0) if far else None
+        try:
+            tri, used, skipped, clean = wireframing.cap_best(ring, chords, V0, walls, toward=toward)
+        except ValueError as e:
+            self.plugin._msg(f"String {no} can't be capped: {e}", Qgis.MessageLevel.Warning, 6)
+            return
+        cap = [[ring[a], ring[b], ring[c]] for a, b, c in tri]
         replaced = int((~keep).sum())
         V, T = E.append_triangles(V0, T0[keep], cap)
         F = wireframing.orient_consistently(T)                   # cap wound like the walls, outward when closed
@@ -578,6 +1003,9 @@ class ToolsMixin:
         self._replaceMesh(mid, m, F, what, vertices=V)
         getattr(self, "_editedWfs", set()).discard(mid)
         notes = []
+        if not clean:
+            notes.append("the cap crosses the walls or itself from every side it was tried - Validate marks the "
+                         "crossing triangles; a tie line across the outline can guide the cap")
         if skipped:
             notes.append(f"{len(skipped)} tie line(s) not used (they cross another tie or run along the outline)")
         if off_vertex:
@@ -585,8 +1013,6 @@ class ToolsMixin:
                          "vertices (snap: Nodes) to guide the cap")
         if notes:
             self.plugin._msg(f"String {no}: " + "; ".join(notes) + ".", Qgis.MessageLevel.Warning, 10)
-        if Mesh(V, F).stats().get("closed"):              # both ends done: check it (an open end is expected)
-            self.validateWireframes([mid], quiet_if_clean=True)
 
     # ------------------------------------------------------------ manual triangles
     def setTriangles(self, on):
@@ -600,6 +1026,7 @@ class ToolsMixin:
                 self._mirrorCheck(self.bTri, False)
         else:
             self.hook.js("window.Q2T4 && Q2T4.stopTriangles()")
+            self.lblTri.setText("")
 
     def _addTriangle(self, pts):
         if not pts or len(pts) != 3:
@@ -654,7 +1081,7 @@ class ToolsMixin:
             what += f" ({dup} already there, not added again)"
         self._pushTriUndo(("add", mid, nt, nv))
         self._replaceMesh(mid, m, T, what, vertices=V)
-        if not str(mid).startswith("built") and mid != "manual" and not getattr(self, "_toldViewOnly", False):
+        if not str(mid).startswith(("built", "qwf:")) and mid != "manual" and not getattr(self, "_toldViewOnly", False):
             self._toldViewOnly = True
             self.plugin._msg(f"{m.name} isn't saved in the strings GeoPackage: the change is in the 3D view only - "
                              "Export writes it to a file.", Qgis.MessageLevel.Info, 8)
@@ -736,6 +1163,15 @@ class ToolsMixin:
         self.hook.js("window.Q2T4 && Q2T4.setSelectedStrings([])")
         self._refreshEditItems()
 
+    def _editFollowsMesh(self):
+        """After an undo / redo of a wireframe: while vertices are being edited, the red vertices in the 3D view
+        move back with the wireframe."""
+        try:
+            if self.hook.js("!!(window.Q2T4 && Q2T4.edit && Q2T4.edit.active)", wait=True):
+                self._refreshEditItems()
+        except Exception as e:
+            log(f"Edit vertices after undo: {e}")
+
     def _meshCopy(self, mid):
         import numpy as np
         from ..core.mesh import Mesh
@@ -747,6 +1183,9 @@ class ToolsMixin:
     def undoAny(self):
         """Ctrl+Z: undo the last string or wireframe edit."""
         st = getattr(self, "_triUndo", None)
+        if st and st[-1][0] == "point":
+            self._pointUndo(st.pop())
+            return
         if st and st[-1][0] == "strings":
             entry = st.pop()
             try:
@@ -758,7 +1197,9 @@ class ToolsMixin:
             self._redoPush(("strings", cur))
             self.plugin._msg("Undone: string edit (Ctrl+Y redoes)", Qgis.MessageLevel.Info, 3)
             return
-        if st:
+        if st and st[-1][0] == "mesh" and len(st[-1]) > 4 and st[-1][4]:
+            self._redoPush(("split", st[-1][1]))          # (redo: split it again)
+        elif st:
             snap = self._meshCopy(st[-1][1])
             if snap is not None:
                 self._redoPush(("mesh", st[-1][1], snap))
@@ -795,6 +1236,18 @@ class ToolsMixin:
                     raise RuntimeError("that wireframe is no longer in the 3D view")
                 self._pushTriUndo(("mesh", mid, self._meshCopy(mid)), keep_redo=True)
                 self._replaceMesh(mid, m, snap.triangles, "redone", vertices=snap.vertices)
+                self._editFollowsMesh()
+            elif entry[0] == "split":
+                from ..core.validate import pieces
+                m = self.hook.meshes.get(entry[1])
+                if m is None:
+                    raise RuntimeError("that wireframe is no longer in the 3D view")
+                n, lab = pieces(m)
+                if n < 2:
+                    raise RuntimeError(f"{m.name} is one piece now")
+                keep = self._redo
+                self.splitWireframe(entry[1], lab)
+                self._redo = keep                            # (splitting again clears redo: keep the rest)
             elif entry[0] == "manualtri":
                 self._manualTris = getattr(self, "_manualTris", []) + [entry[1]]
                 self._showTriangles()
@@ -810,8 +1263,13 @@ class ToolsMixin:
                 self.plugin._msg("That wireframe is no longer in the 3D view.", Qgis.MessageLevel.Warning, 5)
                 return
             if entry[0] == "mesh":
-                _, mid, old = entry
-                self._replaceMesh(mid, m, old.triangles, "repair undone", vertices=old.vertices)
+                mid, old = entry[1], entry[2]
+                what = entry[3] if len(entry) > 3 else "repair undone"
+                self._replaceMesh(mid, m, old.triangles, what, vertices=old.vertices)
+                extra = [x for x in (entry[4] if len(entry) > 4 else ()) if x in self.hook.meshes]
+                if extra:                                   # undoing a split: take back the pieces it saved
+                    self.deleteWireframesFromGpkg(extra, confirm=False)
+                self._editFollowsMesh()
                 return
             if entry[0] == "del":
                 _, mid, face, tri = entry
@@ -827,18 +1285,58 @@ class ToolsMixin:
             self._showTriangles()
 
     # ------------------------------------------------------------ delete triangles
-    def setTriDelete(self, on):
+    def setTriDelete(self, on, mode="tri"):
+        """Delete triangle (mode 'tri') / Delete object (mode 'object'): click in the 3D view. Only wireframes
+        that can be edited are picked."""
+        b = getattr(self, "bObjDel" if mode == "object" else "bTriDel", None)
         if on:
-            if not self.hook.js("!!(window.Q2T4 && Q2T4.startTriDelete())", wait=True):
-                self._mirrorCheck(self.bTriDel, False)
+            allowed = self._editableMeshes()
+            if not allowed:
+                self.plugin._msg(self.WHY_WF_LOCKED.replace("Greyed out: no", "No"), Qgis.MessageLevel.Warning, 10)
+                self._mirrorCheck(b, False)
+                return
+            if not self.hook.js(f"!!(window.Q2T4 && Q2T4.startTriDelete({json.dumps(mode)}, {json.dumps(allowed)}))",
+                                wait=True):
+                self._mirrorCheck(b, False)
         else:
-            self.hook.js("window.Q2T4 && Q2T4.stopTriDelete()")
+            self.hook.js(f"window.Q2T4 && Q2T4.tdel && Q2T4.tdel.mode === {json.dumps(mode)} && Q2T4.stopTriDelete()")
+
+    def setObjDelete(self, on):
+        self.setTriDelete(on, mode="object")
+
+    def deleteSelectedTriangles(self):
+        """Delete selected: the triangles picked with the Select tool."""
+        n = self.hook.js("window.Q2T4 && Q2T4.deleteSelectedTriangles ? Q2T4.deleteSelectedTriangles() : 0", wait=True)
+        if not n:
+            self.plugin._msg("No triangles selected - pick them with Select first (Shift+click adds).",
+                             Qgis.MessageLevel.Info, 6)
+
+    def _deleteObject(self, mid):
+        """Delete object: a whole wireframe (asks first)."""
+        if mid is None or mid not in self.hook.meshes or self._refuseMesh(mid):
+            return
+        from . import hostedwf
+        if str(mid).startswith("built"):
+            self.deleteWireframesFromGpkg([mid])
+        elif hostedwf.parse(mid) is not None:
+            from qgis.PyQt.QtWidgets import QMessageBox
+            lid, fid = hostedwf.parse(mid)[:2]
+            ml = QgsProject.instance().mapLayer(lid)
+            m = self.hook.meshes[mid]
+            if ml is None or QMessageBox.question(self, "Delete object", f"Delete {m.name} from {ml.name()}?\n\n"  # nosec B608 - a message, not SQL
+                                                  "(Undo in QGIS, or don't save the layer's edits, to keep it.)") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            ml.deleteFeature(int(fid))
+            ml.triggerRepaint()
+        elif str(mid).startswith("manual"):
+            self.discardPendingTriangles()
 
     def _deleteTriangle(self, ev):
         import numpy as np
         mid, face = ev.get("id"), int(ev.get("face", -1))
         m = self.hook.meshes.get(mid)
-        if m is None:
+        if m is None or self._refuseMesh(mid):
             return
         T = np.asarray(m.triangles)
         V = np.asarray(m.vertices, float)
@@ -853,19 +1351,55 @@ class ToolsMixin:
             if d[face] > 0.01:
                 self.plugin._msg("Triangle not found - try again.", Qgis.MessageLevel.Warning, 4)
                 return
-        if len(T) <= 1:
-            self.plugin._msg("That's the last triangle - remove the whole wireframe from Objects instead.",
-                             Qgis.MessageLevel.Warning, 6)
+        if len(T) <= 1:                                  # the last triangle: the whole wireframe goes (asks first)
+            self._deleteObject(mid)
             return
         self._pushTriUndo(("del", mid, face, T[face].copy()))
         self._replaceMesh(mid, m, np.delete(T, face, axis=0), "triangle deleted")
 
+    def _deleteTriangles(self, tris):
+        """Delete with triangles selected by the Select tool: all of them, one undo step per wireframe."""
+        import numpy as np
+        by = {}
+        for t in tris:
+            by.setdefault(t.get("id"), []).append(t)
+        n = 0
+        for mid, lst in by.items():
+            m = self.hook.meshes.get(mid)
+            if m is None or self._refuseMesh(mid):
+                continue
+            T = np.asarray(m.triangles)
+            V = np.asarray(m.vertices, float)
+            S = np.sort(V[T], axis=1)                    # each triangle's corners, sorted, for matching
+            drop = set()
+            for t in lst:
+                face, pts = int(t.get("face", -1)), np.sort(np.asarray(t.get("pts") or [], float), axis=0)
+                if len(pts) != 3:
+                    continue
+                if 0 <= face < len(T) and np.abs(S[face] - pts).max() <= 0.01:
+                    drop.add(face)
+                    continue
+                d = np.abs(S - pts[None]).reshape(len(T), -1).max(axis=1)     # face number changed: by corners
+                k = int(np.argmin(d))
+                if d[k] <= 0.01:
+                    drop.add(k)
+            if not drop:
+                continue
+            if len(drop) >= len(T):                      # all of it: the whole wireframe goes (asks first)
+                self._deleteObject(mid)
+                continue
+            self._pushTriUndo(("mesh", mid, m))
+            self._replaceMesh(mid, m, np.delete(T, sorted(drop), axis=0), f"{len(drop)} triangle(s) deleted")
+            n += len(drop)
+        self._triSelCount = 0
+        if n:
+            self.plugin._msg(f"{n} triangle(s) deleted (Ctrl+Z brings them back)", Qgis.MessageLevel.Info, 5)
+        self._refreshEditItems()
+
     # ------------------------------------------------------------ validation
     def _validateEdited(self):
-        mids = [m for m in getattr(self, "_editedWfs", set()) if m in self.hook.meshes]
+        """An edit tool was switched off. Wireframes are only checked when asked (Validate)."""
         self._editedWfs = set()
-        if mids:
-            self.validateWireframes(mids, quiet_if_clean=True)
 
     def validateSelected(self):
         """Validate button: the wireframes selected in the Wireframing box (all, if none is)."""
@@ -884,32 +1418,90 @@ class ToolsMixin:
         oe = [np.asarray(e) for r in reports for e in r.get("open_edge_xyz", [])]
         nm = [np.asarray(e) for r in reports for e in r.get("nonmanifold_edge_xyz", [])]
         bt = [np.vstack([t, t[:1]]) for r in reports for t in map(np.asarray, r.get("bad_triangle_xyz", []))]
+        ct = [np.vstack([t, t[:1]]) for r in reports for t in map(np.asarray, r.get("crossing_triangle_xyz", []))]
         for key, polys, col in (("check:open", oe, "#ff2020"), ("check:nonmanifold", nm, "#ff2bd6"),
-                                ("check:bad", bt, "#ffe000")):
+                                ("check:bad", bt, "#ffe000"), ("check:cross", ct, "#ff8c00")):
             spec = polyline_payload(polys, col, snap="ends", point_size=0) if polys else None
             if spec:
                 spec["snap"] = ""            # marks only: nothing to snap to
                 spec["onTop"] = True
             self.hook.setOverlay(key, spec)
+            if spec and key in self.hook.hiddenOverlays:     # 'Show problems': the check layer is turned on
+                self.hook.setOverlayVisible(key, True)
+        self._fillWfList()
 
     def clearProblemMarks(self):
-        for key in ("check:open", "check:nonmanifold", "check:bad"):
+        for key in ("check:open", "check:nonmanifold", "check:bad", "check:cross"):
             if key in self.hook.overlays:
                 self.hook.setOverlay(key, None)
+
+    def splitWireframe(self, mid, labels):
+        """Split saved wireframe mid by piece label (0 stays in mid; each other piece is saved as a new
+        wireframe). Returns the new wireframes' ids. Undo (Ctrl+Z) puts mid back as it was and deletes the
+        new pieces again (one step); Redo splits it again."""
+        import copy
+        import numpy as np
+        from ..core.mesh import Mesh
+        from ..core.strings import save_wireframe
+        m = self.hook.meshes[mid]
+        V = np.asarray(m.vertices, float)
+        T = np.asarray(m.triangles, np.int64).reshape(-1, 3)
+        labels = np.asarray(labels)
+        base = str(m.name).rsplit(" #", 1)[0]
+        new = []
+        for k in range(1, int(labels.max()) + 1):
+            tk = T[labels == k]
+            used = np.unique(tk)
+            remap = np.full(len(V), -1, np.int64)
+            remap[used] = np.arange(len(used))
+            part = Mesh(V[used], remap[tk], name=f"{base} part {k + 1}")
+            disk = copy.copy(part)
+            disk.vertices = self.store.to_layer_crs(part.vertices)
+            try:
+                wf_no = save_wireframe(self.wireframeGpkg(), disk, part.name, (), self._metricSG(), part.stats(),
+                                       crs=self.store.layer.crs() if self.store.layer is not None else None)
+            except Exception as e:
+                self.plugin._msg(f"{part.name}: not saved - {e}", Qgis.MessageLevel.Critical, 10)
+                continue
+            part.name = f"{part.name} #{wf_no}"
+            st = self.hook.meshStyle(mid) if hasattr(self.hook, "meshStyle") else {}
+            self.hook.addMesh(part, color=st.get("color", "#e0503c"), opacity=st.get("opacity", 0.75),
+                              mid=f"built{wf_no}", zoom=False)
+            self._hostedOwnLoaded(f"built{wf_no}")
+            new.append(f"built{wf_no}")
+        self._pushTriUndo(("mesh", mid, Mesh(V.copy(), T.copy(), name=m.name), "split undone", list(new)))
+        self._replaceMesh(mid, m, T[labels == 0], f"split - {len(new)} piece(s) saved as new wireframes")
+        self.plugin._msg(f"{m.name}: split into {len(new) + 1} wireframes", Qgis.MessageLevel.Success, 8)
+        return new
 
     def validateWireframes(self, mids, quiet_if_clean=False):
         """Check wireframes; clean ones get a short message, problems a prompt with Show / Repair."""
         from qgis.PyQt.QtWidgets import QMessageBox
-        from ..core.validate import validate, repair
+        from ..core.validate import validate, repair, pieces
+        mids = list(mids)
+        for mid in list(mids):                    # separate pieces in one wireframe: offer one wireframe each
+            m = self.hook.meshes.get(mid)
+            if m is None or not str(mid).startswith("built"):
+                continue
+            n, lab = pieces(m)
+            if n < 2:
+                continue
+            sizes = ", ".join(str(int((lab == k).sum())) for k in range(min(n, 8))) + (" …" if n > 8 else "")
+            if QMessageBox.question(self, "Wireframe check",
+                                    f"{m.name} is made of {n} separate pieces ({sizes} triangles).\n\n"
+                                    f"Split it into {n} wireframes? The biggest piece stays in {m.name}; "
+                                    "the others are saved as new wireframes.") == QMessageBox.StandardButton.Yes:
+                mids += self.splitWireframe(mid, lab)
         reports = {mid: validate(self.hook.meshes[mid]) for mid in mids if mid in self.hook.meshes}
         bad = {mid: r for mid, r in reports.items() if r["issues"]}
         if not bad:
             self.clearProblemMarks()
             names = ", ".join(self.hook.meshes[m].name for m in reports)
             txt = []
+            from ..core import units as U
             for m, r in reports.items():
-                txt.append(f"{self.hook.meshes[m].name}: " + (f"closed solid, {r['volume']:,.1f} m³" if r.get("closed")
-                                                              else "OK"))
+                txt.append(f"{self.hook.meshes[m].name}: " + (
+                    f"closed solid, {U.vol_text(r['volume'])} {U.mass_text(r['volume'])}" if r.get("closed") else "OK"))
             if quiet_if_clean:
                 self.plugin._msg("Wireframe check passed - " + "; ".join(txt), Qgis.MessageLevel.Success, 6)
             else:
@@ -925,19 +1517,28 @@ class ToolsMixin:
         mb = QMessageBox(QMessageBox.Icon.Warning, "Wireframe check", "\n".join(lines), parent=self)
         bShow = mb.addButton("Show problems", QMessageBox.ButtonRole.ActionRole)
         fixable = any(r.get("coincident") or r.get("degenerate") or r.get("duplicates") or r.get("inconsistent_edges")
-                      or r.get("inside_out") for r in bad.values())
+                      or r.get("inside_out") or r.get("gaps") for r in bad.values())
         bFix = mb.addButton("Repair", QMessageBox.ButtonRole.AcceptRole) if fixable else None
         mb.addButton(QMessageBox.StandardButton.Close)
         mb.exec()
         if mb.clickedButton() is bShow:
             self._markProblems(list(bad.values()))
             self.plugin._msg("Problems marked in 3D: open edges red, edges on 3+ triangles magenta, bad triangles "
-                             "yellow. Remove the marks in Objects (Wireframe check) or with a clean check.",
+                             "yellow, crossing triangles orange. Remove the marks in Objects (Wireframe check) or with a clean check.",
                              Qgis.MessageLevel.Info, 10)
         elif bFix is not None and mb.clickedButton() is bFix:
+            keep = None                              # a crack is closed onto the strings as they are now
+            try:
+                from ..core.strings import string_records
+                if getattr(self.store, "layer", None) is not None:
+                    import numpy as np
+                    pts = [r[2] for r in string_records(self.store)]
+                    keep = np.vstack(pts) if pts else None
+            except Exception as e:
+                log(f"Repair: string nodes: {e}")
             for mid in bad:
                 m = self.hook.meshes[mid]
-                new, done = repair(m)
+                new, done = repair(m, keep_on=keep)
                 if done:
                     self._pushTriUndo(("mesh", mid, m))
                     self._replaceMesh(mid, m, new.triangles, "repaired: " + ", ".join(done), vertices=new.vertices)
@@ -954,8 +1555,13 @@ class ToolsMixin:
         return reports
 
     def _replaceMesh(self, mid, m, tris, what, vertices=None):
-        """Show (and for saved wireframes, save) mesh mid with new triangles; unused vertices are kept."""
+        """Show (and for saved wireframes, save) mesh mid with new triangles; unused vertices are kept. Nothing
+        happens to a wireframe that isn't being edited (see _meshEditable)."""
         import numpy as np
+        if self._refuseMesh(mid):
+            if getattr(self, "_triUndo", None) and self._triUndo and self._triUndo[-1][1] == mid:
+                self._triUndo.pop()                  # (the undo step pushed for this change)
+            return False
         from ..core import editing as E
         from ..core.mesh import Mesh
         V = np.asarray(m.vertices if vertices is None else vertices, float)
@@ -963,6 +1569,8 @@ class ToolsMixin:
             self._editedWfs = set()
         if mid != "manual":
             self._editedWfs.add(mid)
+        if str(mid).startswith("built") and not getattr(self, "_rebuildingWf", False):
+            self.__dict__.setdefault("_handEdits", set()).add(mid)     # changed by hand since it was linked
         new = Mesh(V, np.asarray(tris, np.int64).reshape(-1, 3), name=m.name,
                    source=getattr(m, "source", ""))
         spec = json.loads(self.hook.payloads[mid])
@@ -977,9 +1585,15 @@ class ToolsMixin:
                                          self.store.layer.crs() if self.store.layer is not None else None)
             except Exception as e:
                 self.plugin._msg(f"Shown, but not saved to the GeoPackage: {e}", Qgis.MessageLevel.Warning, 8)
+        elif str(mid).startswith("qwf:"):                     # a wireframe kept as a QGIS layer: its feature
+            try:
+                self.hostedWf.save(mid, new)
+            except Exception as e:
+                self.plugin._msg(f"Shown, but not saved to the layer: {e}", Qgis.MessageLevel.Warning, 8)
         st = new.stats()
+        from ..core import units as U
         self.plugin._msg(f"{new.name}: {what} - {len(new.triangles):,} triangles, " +
-                         (f"closed, volume {st['volume']:,.1f} m³" if st.get("closed")
+                         (f"closed, volume {U.vol_text(st['volume'])}" if st.get("closed")
                           else f"{st.get('open_edges', 0)} open edges"), Qgis.MessageLevel.Info, 5)
 
     def clearTriangles(self):
@@ -1008,17 +1622,17 @@ class ToolsMixin:
             m = E.triangles_mesh(tris, name=name)
             disk = copy.copy(m)
             disk.vertices = self.store.to_layer_crs(m.vertices)
-            wf_no = save_wireframe(self.wireframeGpkg(), disk, name, (), self.spSG.value(), m.stats(),
+            wf_no = save_wireframe(self.wireframeGpkg(), disk, name, (), self._metricSG(), m.stats(),
                                    crs=self.store.layer.crs() if self.store.layer is not None else None)
         except Exception as e:
             self.plugin._msg(f"Triangles not saved: {e}", Qgis.MessageLevel.Critical, 10)
             return
         m.name = f"{name} #{wf_no}"
         self.hook.addMesh(m, color="#e0503c", opacity=0.75, mid=f"built{wf_no}", zoom=False)
+        self._hostedOwnLoaded(f"built{wf_no}")
         self.clearTriangles()
         self._setActiveWf(f"built{wf_no}")
         self.plugin._msg(f"Saved as wireframe #{wf_no} ({len(m.triangles)} triangles)", Qgis.MessageLevel.Success, 6)
-        self.validateWireframes([f"built{wf_no}"], quiet_if_clean=True)
 
     def addTrianglesToWireframe(self):
         """Move the pending (blue) triangles into a wireframe chosen from a list."""
@@ -1034,10 +1648,70 @@ class ToolsMixin:
         self.mergeTriangles(mid, [list(t) for t in tris], f"{len(tris)} triangle(s) added")
         self.clearTriangles()
 
+    def _moveWhole(self, ids, d):
+        """Move tool, a string dragged by its line: the whole string (or all the selected strings / GeoPackage
+        features with it) shifted by d (project units) - one undo step."""
+        import numpy as np
+        from qgis.core import QgsGeometry, QgsLineString, QgsPoint, QgsPointXY
+        from ..core import editing as E
+        d = np.asarray(d, float).reshape(3)
+        sf = [int(str(i)[2:]) for i in ids if str(i).startswith("s:")]
+        gf = sorted({int(str(i).split(":")[1]) for i in ids if str(i).startswith("g:")})
+        try:
+            if sf and getattr(self.store, "layer", None) is not None:
+                if is_protected(self.store.path):
+                    raise PermissionError("protected folder")
+                lyr = self.store.layer
+                geoms = {}
+                for fid in sf:
+                    pts = self.store.to_layer_crs(E.string_points(self.store, fid) + d)
+                    geoms[fid] = QgsGeometry(QgsLineString([QgsPoint(float(x), float(y), float(z)) for x, y, z in pts]))
+                if lyr.isEditable():
+                    for fid, g in geoms.items():
+                        lyr.changeGeometry(fid, g)
+                else:
+                    lyr.dataProvider().changeGeometryValues(geoms)
+                    lyr.reload()
+                lyr.triggerRepaint()
+                self.store.changed.emit()                # one undo step for them all
+            ml = self._editLayerObj()
+            if gf and ml is not None:
+                xf = self._ptXform(ml, True)
+                geoms, undo = {}, []
+                for fid in gf:
+                    g = QgsGeometry(ml.getFeature(fid).geometry())
+                    undo.append(("move", fid, QgsGeometry(g), {}))
+                    v = g.vertexAt(0)
+                    dx, dy = d[0], d[1]
+                    if xf is not None:                   # the shift in the layer's own units
+                        pa = self._ptXform(ml, False).transform(QgsPointXY(v.x(), v.y()))
+                        b = xf.transform(QgsPointXY(pa.x() + d[0], pa.y() + d[1]))
+                        dx, dy = b.x() - v.x(), b.y() - v.y()
+                    g.translate(float(dx), float(dy), float(d[2]) if v.is3D() else 0.0)
+                    geoms[fid] = g
+                self._ptWrite(ml, geoms=geoms)
+                self._pushTriUndo(("point", ml.id(), "multi", undo))
+        except Exception as e:
+            self.plugin._msg(f"Not moved: {e}", Qgis.MessageLevel.Critical, 8)
+        n = len(sf) + len(gf)
+        if n:
+            self.plugin._msg(f"{n} {'string' if sf else 'feature'}{'s' if n > 1 else ''} moved "
+                             f"{d[0]:+.2f}, {d[1]:+.2f}, {d[2]:+.2f} (Ctrl+Z undoes)", Qgis.MessageLevel.Info, 5)
+        self._refreshEditItems()
+
     def _applyVertexEdit(self, ev):
         from ..core import editing as E
         oid, i = str(ev.get("id")), int(ev.get("i"))
         try:
+            if oid.startswith("g:"):
+                self._geomVertexEdit(oid, "move" if ev["type"] == "vertexMoved" else "delete", i, ev.get("p"))
+                return
+            if oid.startswith("p:"):
+                if ev["type"] == "vertexMoved":
+                    self._pointMove(int(oid[2:]), ev["p"])
+                else:
+                    self._pointDelete(int(oid[2:]))
+                return
             if oid.startswith("s:"):
                 fid = int(oid[2:])
                 if ev["type"] == "vertexMoved":
@@ -1051,16 +1725,558 @@ class ToolsMixin:
                     self.plugin._msg("Wireframe vertices can be moved, not deleted (the triangles need them).",
                                      Qgis.MessageLevel.Warning, 6)
                     return
+                snap = self._meshCopy(mid)                    # the wireframe before the move: an undo step
                 m = E.move_mesh_vertex(self.hook, mid, i, ev["p"])
+                if snap is not None:
+                    self._pushTriUndo(("mesh", mid, snap, "vertex move undone"))
                 if mid.startswith("built") and self.wireframeGpkg():
                     E.update_saved_wireframe(self.wireframeGpkg(), int(mid[5:]), m,
                                              self.store.layer.crs() if self.store.layer is not None else None)
+                elif mid.startswith("qwf:"):
+                    self.hostedWf.save(mid, m)
                 st = m.stats()
+                from ..core import units as U
                 self.plugin._msg(f"{m.name}: vertex {i} moved" +
-                                 (f" - volume now {st['volume']:,.1f} m³" if st.get("closed") else " - mesh is open"),
+                                 (f" - volume now {U.vol_text(st['volume'])}" if st.get("closed") else " - mesh is open"),
                                  Qgis.MessageLevel.Info, 5)
         except Exception as e:
             self.plugin._msg(f"Edit not saved: {e}", Qgis.MessageLevel.Critical, 10)
+
+    # ------------------------------------------------------------ points of a QGIS point layer
+    # Every GeoPackage layer is edited like QGeo 3D's own strings: pick it in the 3D layer list and the same tools
+    # work on it - Move (drag a vertex / point; Delete removes the one under the cursor), Insert (a vertex on a
+    # segment), Select (click / box; Delete deletes the features, F2 opens the feature's form), Digitise (a new
+    # line, polygon or points into it). Written straight into its GeoPackage (never a QGIS edit session); EAST /
+    # NORTH / RL style fields follow a moved point; Ctrl+Z undoes.
+    XYZ_FIELDS = (("east", "easting", "x", "x_coord", "xcoord"), ("north", "northing", "y", "y_coord", "ycoord"),
+                  ("rl", "z", "elev", "elevation", "z_coord", "zcoord", "height"))
+
+    @staticmethod
+    def gpkgEditable(ml):
+        """A GeoPackage layer of points, lines or polygons whose file can be written: editable in 3D."""
+        from qgis.core import QgsVectorDataProvider, QgsVectorLayer
+        if not isinstance(ml, QgsVectorLayer) or ml.geometryType() not in (
+                Qgis.GeometryType.Point, Qgis.GeometryType.Line, Qgis.GeometryType.Polygon):
+            return False
+        if ml.providerType() != "ogr" or not ml.source().split("|")[0].lower().endswith(".gpkg"):
+            return False                                  # only points kept in their own GeoPackage
+        flag = getattr(getattr(Qgis, "VectorProviderCapability", None), "ChangeGeometries", None)
+        if flag is None:                                  # QGIS before 3.40
+            flag = getattr(QgsVectorDataProvider, "ChangeGeometries", None)
+        from ..core import lock
+        if lock.is_locked(ml):                            # not in QGIS edit mode (the pencil): not edited from here
+            return False
+        caps = ml.dataProvider().capabilities()
+        return bool(caps & flag) and not is_protected(
+            ml.source().split("|")[0])
+
+    def setEditLayer(self, layer_id):
+        """The row picked in the 3D layer list: a GeoPackage layer (any - points, lines, polygons) becomes what the
+        edit tools work on, as picking a string or a wireframe does; anything else hands them back to QGeo 3D's
+        strings and wireframes."""
+        ml = QgsProject.instance().mapLayer(layer_id) if layer_id else None
+        own = getattr(self.store, "layer", None)
+        from ..core import lock
+        locked = ml is not None and (own is None or own.id() != ml.id()) and lock.is_locked(ml)
+        if locked != bool(getattr(self, "_lockedPick", None)) or (locked and self._lockedPick != ml.id()):
+            self._lockedPick = ml.id() if locked else None
+            self._toolsSoon()
+        if ml is None or not self.gpkgEditable(ml) or (own is not None and own.id() == ml.id()):
+            layer_id = None
+        if layer_id == getattr(self, "_ptEdit", None):
+            return
+        self._ptEdit = layer_id
+        self._layerSel = []
+        if self.hook.js("!!(window.Q2T4 && Q2T4.edit && Q2T4.edit.active)", wait=True):
+            self._refreshEditItems()                     # the tool on now works on what was picked
+        self._toolsSoon()
+
+    def setPickTarget(self, kind, val):
+        """The row picked in the layer list decides what Select picks: a wireframe -> its triangles, strings ->
+        strings, a GeoPackage layer -> its features, anything else -> strings and triangles."""
+        self._listPick = (kind, tuple(val) if isinstance(val, (tuple, list)) else val)
+        self._pushQueryScope()                           # Query 'only the selected layer' follows the pick
+        spec = {"pick": "all"}
+        if kind == "obj" and isinstance(val, (tuple, list)) and len(val) == 2:
+            if val[0] in ("wf", "mesh") and val[1] in self.hook.meshes:
+                spec = {"pick": "triangles", "mesh": val[1]}
+            elif val[0] in ("slayer", "string", "sfile"):
+                spec = {"pick": "strings"}
+        elif kind == "layer" and self._editLayerObj() is not None:
+            spec = {"pick": "features"}
+        changed = spec != getattr(self, "_pickTarget", None)
+        self._pickTarget = spec
+        self.hook.js(f"window.Q2T4 && Q2T4.setPickTarget && Q2T4.setPickTarget({json.dumps(spec)})")
+        if changed and self.hook.js("!!(window.Q2T4 && Q2T4.edit && Q2T4.edit.active)", wait=True):
+            self._refreshEditItems()                     # the tool on now works on what was picked
+        self._toolsSoon()
+
+    def _editLayerObj(self):
+        """The GeoPackage layer the edit tools work on (picked in the layer list and shown in 3D), or None."""
+        lid = getattr(self, "_ptEdit", None)
+        ml = QgsProject.instance().mapLayer(lid) if lid else None
+        if ml is None:
+            return None
+        from ..core import lock
+        if lock.is_locked(ml):                           # only while it is being edited (QGIS's pencil)
+            return None
+        bt = getattr(self.plugin, "blockTree", None)
+        if bt is not None and not bt.isLayerShown(lid):
+            return None
+        return ml
+
+    def _ptLayer(self):
+        return self._editLayerObj()
+
+    def _ptXform(self, ml, to_layer):
+        from qgis.core import QgsCoordinateTransform
+        prj = QgsProject.instance()
+        a, b = (prj.crs(), ml.crs()) if to_layer else (ml.crs(), prj.crs())
+        return QgsCoordinateTransform(a, b, prj) if a.isValid() and b.isValid() and a != b else None
+
+    @staticmethod
+    def _rings(g):
+        """{(part, ring): [(vertex number, QgsPoint)]} of a geometry, in order."""
+        out = {}
+        try:
+            n = g.constGet().nCoordinates()
+        except AttributeError:
+            return out
+        for k in range(n):
+            r = g.vertexIdFromVertexNr(k)
+            ok, vid = (r if isinstance(r, tuple) else (True, r))
+            if not ok:
+                continue
+            out.setdefault((vid.part, vid.ring), []).append((k, g.vertexAt(k)))
+        return out
+
+    def _pointItems(self):
+        ml = self._ptLayer()
+        if ml is None:
+            return []
+        xf = self._ptXform(ml, False)
+        if ml.geometryType() != Qgis.GeometryType.Point:     # lines / polygons: one item per part / ring
+            from qgis.core import QgsPointXY
+            poly = ml.geometryType() == Qgis.GeometryType.Polygon
+            out = []
+            for f in ml.getFeatures():
+                g = f.geometry()
+                if g is None or g.isNull():
+                    continue
+                for (part, ring), vs in self._rings(g).items():
+                    pts = []
+                    for _k, v in vs:
+                        x, y = v.x(), v.y()
+                        if xf is not None:
+                            q = xf.transform(QgsPointXY(x, y))
+                            x, y = q.x(), q.y()
+                        pts.append([x, y, v.z() if v.is3D() else 0.0])
+                    if len(pts) >= 2:
+                        out.append({"id": f"g:{f.id()}:{part}:{ring}", "pts": pts, "closed": poly})
+            return out
+        out = []
+        for f in ml.getFeatures():
+            g = f.geometry()
+            if g is None or g.isNull():
+                continue
+            v = next(iter(g.vertices()), None)
+            if v is None:
+                continue
+            x, y, z = v.x(), v.y(), (v.z() if v.is3D() else 0.0)
+            if xf is not None:
+                from qgis.core import QgsPointXY
+                q = xf.transform(QgsPointXY(x, y))
+                x, y = q.x(), q.y()
+            out.append({"id": f"p:{f.id()}", "pts": [[x, y, z]], "closed": False})
+        return out
+
+    def _ptGeom(self, ml, p):
+        """Project-CRS point -> geometry in the layer's CRS (and its Z-ness)."""
+        from qgis.core import QgsGeometry, QgsPoint, QgsPointXY, QgsWkbTypes
+        x, y, z = float(p[0]), float(p[1]), float(p[2])
+        xf = self._ptXform(ml, True)
+        if xf is not None:
+            q = xf.transform(QgsPointXY(x, y))
+            x, y = q.x(), q.y()
+        pt = QgsPoint(x, y, z) if QgsWkbTypes.hasZ(ml.wkbType()) else QgsPoint(x, y)
+        g = QgsGeometry(pt)
+        if QgsWkbTypes.isMultiType(ml.wkbType()):
+            g.convertToMultiType()
+        return g, (x, y, z)
+
+    def _ptXyzFields(self, ml):
+        """Field index for x / y / z columns (EAST, NORTH, RL ...) that are numbers, else -1."""
+        out = []
+        names = {n.lower(): i for i, n in enumerate(ml.fields().names())}
+        for alts in self.XYZ_FIELDS:
+            idx = next((names[a] for a in alts if a in names), -1)
+            if idx >= 0 and not ml.fields().at(idx).isNumeric():
+                idx = -1
+            out.append(idx)
+        return out
+
+    def _ptWrite(self, ml, geoms=None, attrs=None, add=None, delete=None):
+        """Into the layer's QGIS edit session (its pencil is on): unsaved until saved in QGIS or with Save here."""
+        if not ml.isEditable():
+            raise IOError("the layer is not being edited - switch editing on (the pencil) first")
+        ml.beginEditCommand("QGeo 3D edit")
+        try:
+            for fid, g in (geoms or {}).items():
+                ml.changeGeometry(fid, g)
+            for fid, vals in (attrs or {}).items():
+                for idx, v in vals.items():
+                    ml.changeAttributeValue(fid, idx, v)
+            new = []
+            if add:
+                feats = list(add)
+                if not ml.addFeatures(feats):
+                    raise IOError("the layer would not take the new point")
+                new = [f.id() for f in feats]
+            if delete:
+                ml.deleteFeatures(list(delete))
+        except Exception:
+            ml.destroyEditCommand()
+            raise
+        ml.endEditCommand()
+        ml.triggerRepaint()
+        self._ptRebuild(ml)
+        return new
+
+    def _ptRebuild(self, ml):
+        """Qgis2threejs draws the layer again (it doesn't follow edits by itself)."""
+        try:
+            w = self.hook.window()
+            L = w.settings.getLayer(ml.id()) if w is not None else None
+            if L is not None and L.visible:
+                w.controller.taskManager.addBuildLayerTask(L)
+        except Exception as e:
+            log(f"3D redraw of {ml.name()}: {e}")
+
+    def _ptXyzChanges(self, ml, xyz):
+        ch = {}
+        for i, val in zip(self._ptXyzFields(ml), xyz):
+            if i >= 0:
+                ch[i] = round(float(val), 3)
+        return ch
+
+    def _pointMove(self, fid, p):
+        ml = self._ptLayer()
+        if ml is None:
+            return
+        f = ml.getFeature(fid)
+        g, xyz = self._ptGeom(ml, p)
+        ch = self._ptXyzChanges(ml, xyz)
+        self._pushTriUndo(("point", ml.id(), "move", fid, f.geometry(), {i: f.attributes()[i] for i in ch}))
+        self._ptWrite(ml, geoms={fid: g}, attrs={fid: ch} if ch else None)
+        self._refreshEditItems()
+        self.plugin._msg(f"{ml.name()}: point moved to {xyz[0]:.2f}, {xyz[1]:.2f}, RL {xyz[2]:.2f}"
+                         + (" (coordinates in its fields too)" if ch else ""), Qgis.MessageLevel.Info, 5)
+
+    def _geomVertexEdit(self, oid, op, i, p=None):
+        """A vertex of a line / polygon layer moved, inserted (after segment i) or deleted."""
+        from qgis.core import QgsGeometry, QgsPoint, QgsPointXY, QgsWkbTypes
+        ml = self._ptLayer()
+        if ml is None:
+            return
+        try:
+            _g, fid, part, ring = oid.split(":")
+            fid, key = int(fid), (int(part), int(ring))
+            f = ml.getFeature(fid)
+            old = QgsGeometry(f.geometry())
+            g = QgsGeometry(f.geometry())
+            vs = self._rings(g).get(key) or []
+            poly = ml.geometryType() == Qgis.GeometryType.Polygon
+            if op == "delete":
+                if len(vs) <= (4 if poly else 2):
+                    self.plugin._msg("That vertex can't go - the " + ("ring needs three corners." if poly else
+                                     "line needs two points."), Qgis.MessageLevel.Warning, 6)
+                    self._refreshEditItems()
+                    return
+                done = g.deleteVertex(vs[int(i)][0])
+            else:
+                x, y, z = float(p[0]), float(p[1]), float(p[2])
+                xf = self._ptXform(ml, True)
+                if xf is not None:
+                    q = xf.transform(QgsPointXY(x, y))
+                    x, y = q.x(), q.y()
+                pt = QgsPoint(x, y, z) if QgsWkbTypes.hasZ(ml.wkbType()) else QgsPoint(x, y)
+                if op == "move":
+                    k = int(i)
+                    done = g.moveVertex(pt, vs[k][0])
+                    if done and poly and k in (0, len(vs) - 1):          # a ring's first / closing point: both
+                        vs2 = self._rings(g).get(key) or []
+                        other = vs2[-1][0] if k == 0 else vs2[0][0]
+                        g.moveVertex(pt, other)
+                else:
+                    done = g.insertVertex(pt, vs[int(i) + 1][0])
+            if not done:
+                raise ValueError("QGIS could not change that vertex")
+            self._ptWrite(ml, geoms={fid: g})
+            self._pushTriUndo(("point", ml.id(), "move", fid, old, {}))
+        except Exception as e:
+            self.plugin._msg(f"Edit not saved: {e}", Qgis.MessageLevel.Critical, 10)
+        self._refreshEditItems()
+
+    def _gPts(self, oid):
+        """(points in the project CRS (n, 3), closed) of a GeoPackage line part / polygon ring 'g:fid:part:ring'."""
+        import numpy as np
+        from qgis.core import QgsPointXY
+        ml = self._editLayerObj()
+        if ml is None:
+            return None
+        try:
+            _g, fid, part, ring = str(oid).split(":")
+            vs = self._rings(ml.getFeature(int(fid)).geometry()).get((int(part), int(ring))) or []
+        except (ValueError, TypeError):
+            return None
+        if len(vs) < 2:
+            return None
+        xf = self._ptXform(ml, False)
+        out = []
+        for _k, v in vs:
+            x, y = v.x(), v.y()
+            if xf is not None:
+                q = xf.transform(QgsPointXY(x, y))
+                x, y = q.x(), q.y()
+            out.append((x, y, v.z() if v.is3D() else 0.0))
+        P = np.array(out, float)
+        closed = ml.geometryType() == Qgis.GeometryType.Polygon or (len(P) > 3 and np.linalg.norm(P[0] - P[-1]) < 1e-3)
+        return P, bool(closed)
+
+    def _gLine(self, ml, pts):
+        """A line geometry in the layer's CRS from project-CRS points."""
+        from qgis.core import QgsGeometry, QgsLineString, QgsPoint, QgsPointXY, QgsWkbTypes
+        xf = self._ptXform(ml, True)
+        z3 = QgsWkbTypes.hasZ(ml.wkbType())
+        conv = []
+        for x, y, z in pts:
+            if xf is not None:
+                q = xf.transform(QgsPointXY(float(x), float(y)))
+                x, y = q.x(), q.y()
+            conv.append(QgsPoint(float(x), float(y), float(z)) if z3 else QgsPoint(float(x), float(y)))
+        g = QgsGeometry(QgsLineString(conv))
+        if QgsWkbTypes.isMultiType(ml.wkbType()):
+            g.convertToMultiType()
+        return g
+
+    def _gNewLike(self, ml, fid, geom):
+        """A new feature with fid's attributes (its key left for the file to number) and geometry geom."""
+        from qgis.core import QgsFeature
+        src = ml.getFeature(fid)
+        f = QgsFeature(ml.fields())
+        f.setAttributes(src.attributes())
+        for i in ml.dataProvider().pkAttributeIndexes():
+            f.setAttribute(i, None)
+        f.setGeometry(geom)
+        return f
+
+    def _geomCut(self, oid, i=None, seg=None, p=None):
+        """Cut tool on a GeoPackage line: an open line becomes two features (both keep its attributes), a closed
+        one opens (without the clicked segment)."""
+        import numpy as np
+        from qgis.core import QgsGeometry
+        ml = self._editLayerObj()
+        got = self._gPts(oid)
+        if ml is None or got is None or ml.geometryType() != Qgis.GeometryType.Line:
+            return
+        pts, closed = got
+        fid = int(str(oid).split(":")[1])
+        old = QgsGeometry(ml.getFeature(fid).geometry())
+        try:
+            if closed:
+                ring = pts[:-1]
+                n = len(ring)
+                k = int(i) % n if i is not None else (int(seg) + 1) % n
+                self._ptWrite(ml, geoms={fid: self._gLine(ml, np.vstack([ring[k:], ring[:k]]))})
+                self._pushTriUndo(("point", ml.id(), "move", fid, old, {}))
+                self.plugin._msg(f"{ml.name()}: line opened", Qgis.MessageLevel.Info, 4)
+            else:
+                if i is not None:
+                    i = int(i)
+                    if i <= 0 or i >= len(pts) - 1:
+                        raise ValueError("cut at an end vertex does nothing - pick an inside vertex or a segment")
+                    a, b = pts[:i + 1], pts[i:]
+                else:
+                    seg = int(seg)
+                    q = (pts[seg] + pts[seg + 1]) / 2.0 if p is None else np.asarray(p, float).reshape(3)
+                    a, b = np.vstack([pts[:seg + 1], [q]]), np.vstack([[q], pts[seg + 1:]])
+                new = self._ptWrite(ml, geoms={fid: self._gLine(ml, a)},
+                                    add=[self._gNewLike(ml, fid, self._gLine(ml, b))])
+                self._pushTriUndo(("point", ml.id(), "multi", [("move", fid, old, {})] + [("add", n_) for n_ in new]))
+                self.plugin._msg(f"{ml.name()}: line cut in two", Qgis.MessageLevel.Info, 4)
+        except Exception as e:
+            self.plugin._msg(f"Not cut: {e}", Qgis.MessageLevel.Warning, 8)
+        self._refreshEditItems()
+
+    def _geomCopy(self, oid):
+        """Copy tool on a GeoPackage line / polygon: the feature duplicated (same attributes)."""
+        from qgis.core import QgsGeometry
+        ml = self._editLayerObj()
+        if ml is None:
+            return
+        fid = int(str(oid).split(":")[1])
+        try:
+            new = self._ptWrite(ml, add=[self._gNewLike(ml, fid, QgsGeometry(ml.getFeature(fid).geometry()))])
+            for n_ in new:
+                self._pushTriUndo(("point", ml.id(), "add", n_))
+            self.plugin._msg(f"{ml.name()}: feature copied", Qgis.MessageLevel.Info, 4)
+        except Exception as e:
+            self.plugin._msg(f"Not copied: {e}", Qgis.MessageLevel.Warning, 8)
+        self._refreshEditItems()
+
+    def _geomClose(self):
+        """Close on the selected GeoPackage lines: each open one gets its first point again at the end."""
+        import numpy as np
+        from qgis.core import QgsGeometry
+        ml = self._editLayerObj()
+        fids = list(getattr(self, "_layerSel", []) or [])
+        if ml is None or ml.geometryType() != Qgis.GeometryType.Line or not fids:
+            self.plugin._msg("Select the open lines to close first (Select tool).", Qgis.MessageLevel.Warning, 6)
+            return
+        geoms, undo = {}, []
+        for fid in fids:
+            got = self._gPts(f"g:{fid}:0:0")
+            if got is None or got[1] or len(got[0]) < 3:
+                continue
+            undo.append(("move", fid, QgsGeometry(ml.getFeature(fid).geometry()), {}))
+            geoms[fid] = self._gLine(ml, np.vstack([got[0], got[0][:1]]))
+        if geoms:
+            try:
+                self._ptWrite(ml, geoms=geoms)
+                self._pushTriUndo(("point", ml.id(), "multi", undo))
+            except Exception as e:
+                self.plugin._msg(f"Not closed: {e}", Qgis.MessageLevel.Warning, 8)
+                return
+        skipped = len(fids) - len(geoms)
+        self.plugin._msg(f"{len(geoms)} line(s) closed" + (f", {skipped} already closed or under 3 points"
+                                                             if skipped else ""), Qgis.MessageLevel.Info, 5)
+        self._refreshEditItems()
+
+    def _digitisedInto(self, ev):
+        """Digitise with a GeoPackage layer picked: the new line / polygon (closed) / points go into it."""
+        from qgis.core import QgsFeature, QgsGeometry, QgsLineString, QgsPoint, QgsPointXY, QgsPolygon, QgsWkbTypes
+        ml = self._editLayerObj()
+        pts = list(ev.get("pts") or [])
+        if ml is None or not pts:
+            return
+        xf = self._ptXform(ml, True)
+        z3 = QgsWkbTypes.hasZ(ml.wkbType())
+        conv = []
+        for x, y, z in pts:
+            if xf is not None:
+                q = xf.transform(QgsPointXY(float(x), float(y)))
+                x, y = q.x(), q.y()
+            conv.append(QgsPoint(float(x), float(y), float(z)) if z3 else QgsPoint(float(x), float(y)))
+        kind = ml.geometryType()
+        geoms = []
+        if kind == Qgis.GeometryType.Point:
+            geoms = [QgsGeometry(p.clone()) for p in conv]
+        elif kind == Qgis.GeometryType.Line:
+            if len(conv) >= 2:
+                if self.cbClosed.isChecked() and len(conv) >= 3:
+                    conv.append(conv[0].clone())
+                geoms = [QgsGeometry(QgsLineString(conv))]
+        elif len(conv) >= 3:
+            ring = QgsLineString(conv + [conv[0].clone()])
+            poly = QgsPolygon()
+            poly.setExteriorRing(ring)
+            geoms = [QgsGeometry(poly)]
+        if not geoms:
+            self.plugin._msg(f"Not enough points for a {'line' if kind == Qgis.GeometryType.Line else 'polygon'}.",
+                             Qgis.MessageLevel.Warning, 5)
+            return
+        feats = []
+        for g in geoms:
+            if QgsWkbTypes.isMultiType(ml.wkbType()):
+                g.convertToMultiType()
+            f = QgsFeature(ml.fields())
+            f.setGeometry(g)
+            if kind == Qgis.GeometryType.Point:
+                v = g.vertexAt(0)
+                for i, val in self._ptXyzChanges(ml, (v.x(), v.y(), v.z() if v.is3D() else 0.0)).items():
+                    f.setAttribute(i, val)
+            for i in ml.dataProvider().pkAttributeIndexes():
+                f.setAttribute(i, None)
+            feats.append(f)
+        try:
+            new = self._ptWrite(ml, add=feats)
+        except Exception as e:
+            self.plugin._msg(f"Not added to {ml.name()}: {e}", Qgis.MessageLevel.Critical, 10)
+            return
+        for fid in new:
+            self._pushTriUndo(("point", ml.id(), "add", fid))
+        self._refreshEditItems()
+        self.plugin._msg(f"{len(new)} feature(s) added to {ml.name()}", Qgis.MessageLevel.Info, 4)
+
+    def _pointDelete(self, fid):
+        from qgis.core import QgsFeature
+        ml = self._ptLayer()
+        if ml is None:
+            return
+        f = QgsFeature(ml.getFeature(fid))
+        self._ptWrite(ml, delete=[fid])
+        self._pushTriUndo(("point", ml.id(), "delete", f))
+        self._refreshEditItems()
+        self.plugin._msg(f"{ml.name()}: point deleted (Ctrl+Z brings it back)", Qgis.MessageLevel.Info, 5)
+
+    def _pointForm(self, fid, added=False):
+        """A point's attributes in QGIS's own form (the layer is opened for editing for it, then saved)."""
+        ml = self._ptLayer()
+        if ml is None:
+            return
+        try:
+            fid = int(fid)
+        except (TypeError, ValueError):
+            return
+        f = ml.getFeature(fid)
+        if not f.isValid():
+            return
+        if ml.isEditable() and ml.isModified():
+            self.plugin._msg(f"{ml.name()} has unsaved edits in QGIS - save or discard them first.",
+                             Qgis.MessageLevel.Warning, 8)
+            return
+        was = ml.isEditable()
+        if not was:
+            ml.startEditing()
+        ok = self.plugin.iface.openFeatureForm(ml, f, False, False)
+        if ok:
+            if not ml.commitChanges():
+                self.plugin._msg(f"{ml.name()}: attributes not saved - {'; '.join(ml.commitErrors())}",
+                                 Qgis.MessageLevel.Warning, 10)
+        else:
+            ml.rollBack()
+        if ok:
+            self._ptRebuild(ml)
+            self._refreshEditItems()
+            if added:
+                self.plugin._msg(f"{ml.name()}: point added", Qgis.MessageLevel.Success, 4)
+
+    def _pointUndo(self, entry, quiet=False):
+        _p, lid, kind = entry[:3]
+        ml = QgsProject.instance().mapLayer(lid)
+        if ml is None:
+            self.plugin._msg("Can't undo: that layer is gone.", Qgis.MessageLevel.Warning, 6)
+            return
+        try:
+            if kind == "move":
+                fid, geom, attrs = entry[3:]
+                self._ptWrite(ml, geoms={fid: geom}, attrs={fid: attrs} if attrs else None)
+            elif kind == "delete":
+                self._ptWrite(ml, add=[entry[3]])
+            elif kind == "add":
+                self._ptWrite(ml, delete=[entry[3]])
+            elif kind == "multi":                        # several steps of one edit (a cut: shortened + added)
+                for step in reversed(entry[3]):
+                    self._pointUndo(("point", lid) + tuple(step), quiet=True)
+        except Exception as e:
+            self.plugin._msg(f"Can't undo: {e}", Qgis.MessageLevel.Warning, 6)
+            return
+        if quiet:
+            return
+        if getattr(self, "_ptEdit", None) == lid:
+            self._refreshEditItems()
+        self.plugin._msg(f"Undone: {'delete' if kind == 'delete' else 'add' if kind == 'add' else 'edit'} "
+                         f"in {ml.name()}", Qgis.MessageLevel.Info, 4)
 
     # ------------------------------------------------------------ saved views
     def _views(self):
@@ -1075,6 +2291,11 @@ class ToolsMixin:
     def _setViews(self, views):
         QgsProject.instance().writeEntry(VIEWS_SCOPE, VIEWS_KEY, json.dumps(views))
         self._fillViews()
+
+    def _readProjectViews(self, *_a):
+        from qgis.PyQt import sip
+        if not getattr(self, "_dead", False) and not sip.isdeleted(self.lstViews):
+            self._fillViews()
 
     def _buildViews(self):
         from . import panelwidgets as P
@@ -1099,7 +2320,7 @@ class ToolsMixin:
                            P.tool("/mActionDeleteSelected.svg", "Forget the selected view", self.deleteView)))
         self._fillViews()
         with contextlib.suppress(Exception):
-            QgsProject.instance().readProject.connect(lambda *_: self._fillViews())
+            QgsProject.instance().readProject.connect(self._readProjectViews)
         return w
 
     def _fillViews(self):
@@ -1128,6 +2349,9 @@ class ToolsMixin:
         if s is not None and self.baseSection is not None:
             vw["sec"] = {"a": list(self.baseSection.a), "b": list(self.baseSection.b), "width": s.width,
                          "offset": self.offset}
+        lv = self.levelSpec() if hasattr(self, "levelSpec") else None
+        if lv:
+            vw["level"] = {"rl": lv["rl"], "width": lv["width"]}
         views.append(vw)
         self._setViews(views)
         self.lstViews.setCurrentRow(len(views) - 1)
@@ -1146,6 +2370,12 @@ class ToolsMixin:
                 self._update()
             except Exception as e:
                 log(f"View section not restored: {e}")
+        if vw.get("level"):
+            try:
+                self.spWidth.setValue(vw["level"]["width"])
+                self.setLevel(vw["level"]["rl"])
+            except Exception as e:
+                log(f"View level not restored: {e}")
         self.hook.js(f"window.Q2T4 && Q2T4.setViewState({json.dumps(vw)})")
         self.lstViews.setCurrentRow(i)
 
@@ -1222,6 +2452,9 @@ class ToolsMixin:
             cx, cy = s.centre
             parts.append(f"Section {s.azimuth:.1f}° looking {s.view_azimuth:.1f}° · width {s.width:g} m · "
                          f"centre {cx:,.1f} E {cy:,.1f} N · offset {self.offset:+.1f} m")
+        lv = self.levelSpec() if hasattr(self, "levelSpec") else None
+        if lv:
+            parts.append(f"Level {lv['rl']:,.1f} RL · {lv['width']:g} m thick")
         parts.append(prj.description() or prj.authid())
         return "  ·  ".join(parts)
 
@@ -1285,6 +2518,7 @@ class LeapfrogMixin:
                 self.plugin._msg(str(e), Qgis.MessageLevel.Warning, 8)
         if not els:
             return None
+        fresh = crs is None and not getattr(self, "_reloading", False)     # (a reload passes the CRS)
         if crs is None:
             from .crsdialog import ask_source_crs
             pts = [e.get("vertices") if e["kind"] != "blocks" else e["xyz"] @ e["rot"].T + e["origin"] for e in els]
@@ -1293,6 +2527,19 @@ class LeapfrogMixin:
                 return None
         prj = self.projectCrs()
         name0 = os.path.splitext(os.path.basename(path))[0]
+        # the one import question for the surfaces, lines and points (block models ask their own, as any block model)
+        tgt = None
+        if fresh and any(e["kind"] in ("surface", "lines", "points") for e in els):
+            keep = self._storageChoice(f"{name0} (surfaces, lines and points)", path, folder=False)
+            if keep is None:
+                return None
+            if keep != "readonly":
+                tgt = keep[1] if keep[0] == "add" else self._pickSave(
+                    f"Save {name0} as a GeoPackage",
+                    os.path.join(self._defaultSaveDir(path), f"{name0}.gpkg"), keep=True)
+                if not tgt:
+                    return None
+        mids, geo = [], []
         done = 0
         for e in els:
             k = e["kind"]
@@ -1304,6 +2551,7 @@ class LeapfrogMixin:
                 res = self.plugin.addMesh(m, **({"color": e["color"]} if e.get("color") else {}))
                 if res:
                     self.registerImport(res[0], "mesh", path, crs)
+                    mids.append(res[0])
                     done += 1
             elif k in ("lines", "points"):
                 from ..core.strings import mixed_payload
@@ -1321,7 +2569,10 @@ class LeapfrogMixin:
                     pl = [v[i:i + 1] for i in range(len(v))]
                 key = f"omf:{name0}:{e['name']}"
                 self.hook.setOverlay(key, mixed_payload(pl, e.get("color") or "#00c8ff", point_size=4))
-                self.registerImport(key, "overlay", path, crs)
+                uid = e.get("uid") or next((u for u, nm, _k, _i in items if nm == e["name"]), None)
+                self.registerImport(key, "overlay", path, crs,             # a CRS change reads it again
+                                    reload=(lambda c, p=path, u=uid: self.openOmf(p, c, uids=[u])) if uid else None)
+                geo.append((key, k, e["name"], pl))
                 done += 1
             elif k == "blocks":
                 from ..core.blockmodel import BlockModel
@@ -1347,7 +2598,71 @@ class LeapfrogMixin:
                 self._addBlockModel(bm, path, crs=crs)
                 done += 1
         self.plugin._msg(f"{done} element(s) from {os.path.basename(path)}", Qgis.MessageLevel.Success, 6)
+        if tgt:
+            if geo:
+                self._omfToGpkg(tgt, name0, geo)
+            if mids:                                   # surfaces: saved as editable wireframes, as any import
+                QTimer.singleShot(0, lambda: self.meshesToGpkg(mids, tgt))
         return done
+
+    def _omfToGpkg(self, gpkg, name0, geo):
+        """OMF lines and points (already shown, in the project CRS) written to a GeoPackage - a new file or one the
+        user has (tables added, nothing replaced) - and opened in QGIS in a group of the file's name; QGeo 3D's
+        copies then follow those layers (asQgisLayers)."""
+        import re
+        from osgeo import ogr, osr
+        from ..core.crs import open_gpkg_layer
+        prj = self.projectCrs()
+        srs = osr.SpatialReference()
+        srs.ImportFromWkt(prj.toWkt())
+        try:
+            ds = ogr.Open(gpkg, 1) if os.path.exists(gpkg) else ogr.GetDriverByName("GPKG").CreateDataSource(gpkg)
+            if ds is None:
+                raise IOError(f"can't open {gpkg} for writing")
+            have = {ds.GetLayer(i).GetName().lower() for i in range(ds.GetLayerCount())}
+            made = []
+            for key, kind, name, pl in geo:
+                t = base = re.sub(r"[^A-Za-z0-9_]+", "_", f"{name0}_{name}").strip("_") or "omf"
+                i = 2
+                while t.lower() in have:
+                    t = f"{base}_{i}"
+                    i += 1
+                have.add(t.lower())
+                lyr = ds.CreateLayer(t, srs, ogr.wkbLineString25D if kind == "lines" else ogr.wkbPoint25D)
+                lyr.CreateField(ogr.FieldDefn("name", ogr.OFTString))
+                lyr.StartTransaction()
+                for pts in pl:
+                    g = ogr.Geometry(ogr.wkbLineString25D if kind == "lines" else ogr.wkbPoint25D)
+                    if kind == "lines":
+                        if len(pts) < 2:
+                            continue
+                        for x, y, z in pts:
+                            g.AddPoint(float(x), float(y), float(z))
+                    else:
+                        g.AddPoint(*(float(c) for c in pts[0]))
+                    f = ogr.Feature(lyr.GetLayerDefn())
+                    f.SetField("name", name)
+                    f.SetGeometry(g)
+                    lyr.CreateFeature(f)
+                lyr.CommitTransaction()
+                made.append((key, t))
+            ds = None
+        except Exception as e:
+            self.plugin._msg(f"{name0}: lines / points not written to {gpkg}: {e}", Qgis.MessageLevel.Critical, 10)
+            return
+        prj_ = QgsProject.instance()
+        root = prj_.layerTreeRoot()
+        grp = root.findGroup(name0) or root.insertGroup(0, name0)
+        added = self.__dict__.setdefault("_addedTo", {})
+        for key, t in made:
+            ql = open_gpkg_layer(gpkg, t, t)
+            if ql.isValid():
+                prj_.addMapLayer(ql, False)
+                grp.addLayer(ql)
+            added[(key, gpkg)] = {t: t}                  # this element is this table only (not the whole file)
+            QTimer.singleShot(0, lambda k=key: self.asQgisLayers(k))   # QGeo 3D's copy follows the layer
+        self.plugin._msg(f"{name0}: {len(made)} line / point table(s) saved in {gpkg} and opened in QGIS.",
+                         Qgis.MessageLevel.Success, 10)
 
 
 def grab_view(w, hook=None):

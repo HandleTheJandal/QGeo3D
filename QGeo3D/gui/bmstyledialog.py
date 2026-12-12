@@ -74,7 +74,7 @@ class BmStyleDialog(QDialog):
         bb.rejected.connect(self.reject)
         bb.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(self.apply)
         lay.addWidget(bb)
-        self.cbField.currentTextChanged.connect(lambda _t: self._fill(self._current()))
+        self.cbField.currentTextChanged.connect(lambda *_: self._fill(self._current()))
         self.cbKind.currentIndexChanged.connect(self._kindChanged)
         self._fill(self._current())
 

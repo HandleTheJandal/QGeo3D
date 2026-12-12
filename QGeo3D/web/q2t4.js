@@ -3,11 +3,12 @@
 (function () {
 	"use strict";
 
-	var VERSION = "0.13.36";
-	if (window.Q2T4 && window.Q2T4.version === VERSION) {
+	var VERSION = "0.14.6";
+	if (window.Q2T4 && window.Q2T4.version === VERSION && typeof window.Q2T4.attach === "function") {
 		window.Q2T4.attach();
 		return;
 	}
+	// (one left half-made by a load that failed part-way is replaced, not kept forever)
 	// newer module replacing an older one (dev reload): drop the old group + UI
 	if (window.Q2T4) {
 		var old = window.Q2T4;
@@ -15,6 +16,8 @@
 		var oldUi = document.getElementById("q2t4-toolbar");
 		if (oldUi) oldUi.parentNode.removeChild(oldUi);
 		if (old.sectionFrame && old.sectionFrame.parent) old.sectionFrame.parent.remove(old.sectionFrame);
+		if (old.levelFrame && old.levelFrame.parent) old.levelFrame.parent.remove(old.levelFrame);
+		if (old.ld && old.ld.active && old.stopLevelDraw) old.stopLevelDraw();
 		if (old.digObj && old.digObj.parent) old.digObj.parent.remove(old.digObj);
 		if (old.queryObj && old.queryObj.parent) old.queryObj.parent.remove(old.queryObj);
 		var oldQ = document.getElementById("q2t4-query");
@@ -116,8 +119,8 @@
 		["D", "Digitise string on / off"],
 		["E / M / I / U / C", "Select / Move / Insert / Cut / Copy strings"],
 		["O", "Close the selected strings"],
-		["S", "Snapping on / off (digitising, measuring, triangles)"],
-		["T", "Trace along a string (digitising)"],
+		["S", "Snapping on / off (any time; also the Snap button)"],
+		["T", "Trace along a string on / off (any time; also the Trace button)"],
 		["Backspace / Ctrl + Z", "Undo (the last click, else the last edit)"],
 		["Enter / Right-click / Double-click", "Finish the string"],
 		["Esc", "Cancel the string (twice: stop)"],
@@ -138,6 +141,48 @@
 		if (ab) ab.insertAdjacentHTML("beforeend", "<div>Mining tools by <a href='https://github.com/HandleTheJandal/QGeo3D'>QGeo 3D</a>.</div>");
 	};
 
+	// busy spinner over the view while QGeo 3D runs a command: G.busy("Reading x.grd…") / G.busy(null).
+	// Drawn by CSS in this page's process, so it keeps turning while QGIS itself is busy.
+	G.busy = function (text) {
+		var el = document.getElementById("q2t4-busy");
+		if (!text) { if (el) el.style.display = "none"; return true; }
+		if (!document.getElementById("q2t4-busy-css")) {
+			var st = document.createElement("style");
+			st.id = "q2t4-busy-css";
+			st.textContent = "@keyframes q2t4spin{to{transform:rotate(360deg)}}" +
+				"#q2t4-busy{position:absolute;top:44px;left:50%;transform:translateX(-50%);z-index:50;" +
+				"background:rgba(20,28,36,.82);color:#fff;font:600 13px Segoe UI,Arial,sans-serif;" +
+				"padding:7px 14px 7px 10px;border-radius:16px;pointer-events:none;white-space:nowrap;" +
+				"display:flex;align-items:center;gap:9px;box-shadow:0 2px 8px rgba(0,0,0,.35)}" +
+				"#q2t4-busy i{width:14px;height:14px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;" +
+				"border-radius:50%;animation:q2t4spin .8s linear infinite;display:inline-block}";
+			document.head.appendChild(st);
+		}
+		if (!el) {
+			el = document.createElement("div");
+			el.id = "q2t4-busy";
+			el.innerHTML = "<i></i><span></span>";
+			document.body.appendChild(el);
+		}
+		el.lastChild.textContent = String(text);
+		el.style.display = "flex";
+		return true;
+	};
+
+	// wheel / middle-drag zoom speed (OrbitControls.zoomSpeed, 1 = as Qgis2threejs has it); kept across camera
+	// switches, which make new controls
+	G._zoomSpeed = G._zoomSpeed || 1;
+	G._applyZoomSpeed = function () {
+		if (window.app && app.controls) app.controls.zoomSpeed = G._zoomSpeed;
+	};
+	G.setZoomSpeed = function (v) {
+		v = +v;
+		if (!(v > 0)) v = 1;
+		G._zoomSpeed = Math.min(20, v);
+		G._applyZoomSpeed();
+		return G._zoomSpeed;
+	};
+
 	G.attach = function () {
 		if (!window.app || !app.scene) return false;
 		var scene = app.scene;
@@ -150,6 +195,14 @@
 		if (G.group.parent !== scene) scene.add(G.group);
 		if (G._hookZoomToLayer) G._hookZoomToLayer();
 		if (G._hookTools) G._hookTools();
+		G._wrapSwitchCamera();
+		G._applyZoomSpeed();
+		G._hookNearFar();
+		G._hookOrthoResize();
+		G._hookBatch();
+		G._hookTriCount();
+		G._watchUserCamera();
+		if (G._fixOrthoAspect()) app.render();
 		if (G._hookGrid) { G._hookGrid(); window.setTimeout(function () { if (window.Q2T4 && Q2T4.updateGrid) Q2T4.updateGrid(); }, 50); }
 
 		// v2 hook dispatches to the current module (window.Q2T4), so it survives hot reloads.
@@ -227,6 +280,158 @@
 	//   plan: looking straight down, north up
 	//   N/E/S/W: horizontal view looking towards that direction (map rotation respected)
 	var VIEW_DIRS = {N: [0, 1], E: [1, 0], S: [0, -1], W: [-1, 0]};
+	// Cut a section in the 3D view: the view pivots to plan, click A then B (snaps when snapping is on, else on
+	// the horizontal plane through the orbit point); the line follows the mouse. Esc cancels.
+	G.sd = G.sd || {active: false};
+	function sdPoint(ev) {
+		var s = G.dig && G.dig.snapOn ? G.snapAt(ev.clientX, ev.clientY) : null;
+		if (s && s.kind !== "section" && s.kind !== "free") return s.p.clone();
+		var off = offsetOf(app.renderer.domElement);
+		var v = new THREE.Vector2(((ev.clientX - off.left) / app.width) * 2 - 1, -((ev.clientY - off.top) / app.height) * 2 + 1);
+		var rc = new THREE.Raycaster(); rc.setFromCamera(v, app.camera);
+		var z = app.controls && app.controls.target ? app.controls.target.z : 0;
+		return rc.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), -z), new THREE.Vector3());
+	}
+	function sdDraw(a, b) {
+		var o = G.sd.line;
+		if (!o) {
+			o = G.sd.line = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: "#E8341C", depthTest: false}));
+			o.renderOrder = 1002; app.scene.add(o);
+			var pm = new THREE.PointsMaterial({color: "#E8341C", size: 9, sizeAttenuation: false, depthTest: false});
+			G.sd.ends = new THREE.Points(new THREE.BufferGeometry(), pm); G.sd.ends.renderOrder = 1003; app.scene.add(G.sd.ends);
+		}
+		o.geometry.dispose(); o.geometry = new THREE.BufferGeometry().setFromPoints(b ? [a, b] : []);
+		G.sd.ends.geometry.dispose(); G.sd.ends.geometry = new THREE.BufferGeometry().setFromPoints(b ? [a, b] : (a ? [a] : []));
+		app.render();
+	}
+	function sdDown(ev) {
+		if (!G.sd.active || ev.button !== 0 || ev.ctrlKey || ev.metaKey) return;
+		var p = sdPoint(ev);
+		ev.stopPropagation(); ev.preventDefault();
+		if (!p) return;
+		if (!G.sd.a) { G.sd.a = p; sdDraw(p, null); status("Section: click B (Esc cancels)", 0); return; }
+		var A = G.worldToMap(G.sd.a), B = G.worldToMap(p);
+		G.stopSecDraw();
+		if (Math.hypot(B.x - A.x, B.y - A.y) > 1e-6) G.dig.events.push({type: "sectionDrawn3D", a: [A.x, A.y], b: [B.x, B.y]});
+		else G.dig.events.push({type: "sectionDrawn3D", cancel: true});       // A = B: no line (the button goes off)
+	}
+	function sdMove(ev) {
+		if (!G.sd.active || !G.sd.a) return;
+		var p = sdPoint(ev);
+		if (p) sdDraw(G.sd.a, p);
+	}
+	function sdKey(ev) {
+		if (G.sd.active && ev.keyCode === 27) { G.stopSecDraw(); G.dig.events.push({type: "sectionDrawn3D", cancel: true}); }
+	}
+	G.startSecDraw = function () {
+		if (G.edit && G.edit.active && G.stopEdit) G.stopEdit();
+		G.setView("plan");
+		var c = app.controls, el = app.renderer.domElement;
+		if (c) { if (!app._q2t4MB) app._q2t4MB = Object.assign({}, c.mouseButtons); c.mouseButtons = {LEFT: -1, MIDDLE: app._q2t4MB.MIDDLE, RIGHT: app._q2t4MB.RIGHT}; }
+		G.sd.active = true; G.sd.a = null;
+		el.addEventListener("mousedown", sdDown, true);
+		el.addEventListener("mousemove", sdMove, true);
+		window.addEventListener("keydown", sdKey, true);
+		el.style.cursor = "crosshair";
+		status("Section in plan: click A then B (snaps; right-drag pans, wheel zooms, Esc cancels)", 0);
+	};
+	// how steep the view is: the z of the unit view direction (-1 = straight down, 0 = level)
+	G.viewDirZ = function () {
+		if (!app.camera || !app.controls) return null;
+		return new THREE.Vector3().subVectors(app.controls.target, app.camera.position).normalize().z;
+	};
+	// level an oblique view: keep its bearing and distance, look horizontally at the orbit point
+	G.levelView = function () {
+		var cam = app.camera, t = app.controls.target, d = new THREE.Vector3().subVectors(cam.position, t);
+		var dist = d.length(), h = Math.hypot(d.x, d.y);
+		if (h < 1e-9) { d.set(0, -1, 0); h = 1; }          // straight down: look north
+		cam.position.set(t.x + d.x / h * dist, t.y + d.y / h * dist, t.z);
+		cam.up.set(0, 0, 1);
+		cam.lookAt(t);
+		if (G.updateGrid) G.updateGrid();
+		app.updateControlsAndRender();
+	};
+	// Cut a horizontal section in a side view: a level line follows the mouse; click sets the RL (snaps to a
+	// point on a drillhole, string or surface when snapping is on). Esc cancels.
+	G.ld = G.ld || {active: false};
+	function ldPoint(ev) {
+		var s = G.dig && G.dig.snapOn ? G.snapAt(ev.clientX, ev.clientY) : null;
+		if (s && s.kind !== "section" && s.kind !== "free") return s.p.clone();
+		var off = offsetOf(app.renderer.domElement);
+		var v = new THREE.Vector2(((ev.clientX - off.left) / app.width) * 2 - 1, -((ev.clientY - off.top) / app.height) * 2 + 1);
+		var rc = new THREE.Raycaster(); rc.setFromCamera(v, app.camera);
+		var n = new THREE.Vector3().subVectors(app.camera.position, app.controls.target); n.z = 0;
+		if (n.lengthSq() < 1e-12) return null;
+		n.normalize();                                   // the vertical plane through the orbit point, facing us
+		return rc.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(n, app.controls.target), new THREE.Vector3());
+	}
+	function ldDraw(p) {
+		var o = G.ld.line;
+		if (!o) {
+			o = G.ld.line = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: "#1c7ee8", depthTest: false}));
+			o.renderOrder = 1002; app.scene.add(o);
+		}
+		var r = new THREE.Vector3().subVectors(app.controls.target, app.camera.position); r.z = 0;
+		r.set(-r.y, r.x, 0).normalize();                 // across the screen, level
+		var cam = app.camera, half = cam.isPerspectiveCamera ?
+			cam.position.distanceTo(app.controls.target) * Math.tan(cam.fov * Math.PI / 360) * cam.aspect * 1.5 :
+			(cam.right - cam.left) / cam.zoom;
+		o.geometry.dispose();
+		o.geometry = new THREE.BufferGeometry().setFromPoints(p ? [p.clone().addScaledVector(r, -half), p.clone().addScaledVector(r, half)] : []);
+		if (p) status("Horizontal section at " + G.worldToMap(p).z.toFixed(1) + " " + ax("RL") + ": click to cut (Esc cancels)", 0);
+		app.render();
+	}
+	function ldDown(ev) {
+		if (!G.ld.active || ev.button !== 0 || ev.ctrlKey || ev.metaKey) return;
+		var p = ldPoint(ev);
+		ev.stopPropagation(); ev.preventDefault();
+		if (!p) return;
+		var rl = G.worldToMap(p).z;
+		G.stopLevelDraw();
+		G.dig.events.push({type: "levelDrawn3D", rl: Math.round(rl * 10) / 10});
+	}
+	function ldMove(ev) { if (G.ld.active) ldDraw(ldPoint(ev)); }
+	function ldKey(ev) {
+		if (G.ld.active && ev.keyCode === 27) { G.stopLevelDraw(); G.dig.events.push({type: "levelDrawn3D", cancel: true}); }
+	}
+	G.startLevelDraw = function () {
+		if (G.edit && G.edit.active && G.stopEdit) G.stopEdit();
+		var dz = G.viewDirZ();
+		if (dz !== null && Math.abs(dz) > 0.34) G.levelView();       // oblique: level the view first
+		var c = app.controls, el = app.renderer.domElement;
+		if (c) { if (!app._q2t4MB) app._q2t4MB = Object.assign({}, c.mouseButtons); c.mouseButtons = {LEFT: -1, MIDDLE: app._q2t4MB.MIDDLE, RIGHT: app._q2t4MB.RIGHT}; }
+		G.ld.active = true;
+		el.addEventListener("mousedown", ldDown, true);
+		el.addEventListener("mousemove", ldMove, true);
+		window.addEventListener("keydown", ldKey, true);
+		el.style.cursor = "crosshair";
+		status("Horizontal section: click at the RL (snaps; right-drag pans, wheel zooms, Esc cancels)", 0);
+	};
+	G.stopLevelDraw = function () {
+		var el = app.renderer.domElement;
+		G.ld.active = false;
+		el.removeEventListener("mousedown", ldDown, true);
+		el.removeEventListener("mousemove", ldMove, true);
+		window.removeEventListener("keydown", ldKey, true);
+		el.style.cursor = "";
+		if (G.ld.line) { app.scene.remove(G.ld.line); G.ld.line.geometry.dispose(); G.ld.line = null; }
+		if (app.controls && app._q2t4MB && !G.toolsActive()) app.controls.mouseButtons = Object.assign({}, app._q2t4MB);
+		status("", 1);
+		app.render();
+	};
+	G.stopSecDraw = function () {
+		var el = app.renderer.domElement;
+		G.sd.active = false; G.sd.a = null;
+		el.removeEventListener("mousedown", sdDown, true);
+		el.removeEventListener("mousemove", sdMove, true);
+		window.removeEventListener("keydown", sdKey, true);
+		el.style.cursor = "";
+		if (G.sd.line) { app.scene.remove(G.sd.line); app.scene.remove(G.sd.ends); G.sd.line = null; G.sd.ends = null; }
+		if (app.controls && app._q2t4MB && !G.toolsActive()) app.controls.mouseButtons = Object.assign({}, app._q2t4MB);
+		status("", 1);
+		app.render();
+	};
+
 	G.setView = function (name) {
 		var cam = app.camera, t = app.controls.target;
 		if (!t || !sceneReady()) return;
@@ -251,8 +456,349 @@
 		G._updateToolbar();
 	};
 
+	// Qgis2threejs sets the camera's near / far clipping planes from the bounds of its own map layers only.
+	// With no QGIS layer shown those bounds are empty (a point at the scene origin), so QGeo 3D's wireframes,
+	// strings and blocks were clipped away. The near / far planes take our objects into account too.
+	G._ourSphere = function () {
+		if (!G.group || !G.group.parent || !G.group.visible) return null;
+		var sig = [], u = app.scene.userData || {}, be = u.baseExtent || {};
+		G.group.children.forEach(function (c) { sig.push(c.uuid, c.visible ? 1 : 0, c.children.length); });
+		sig.push(u.zScale, be.cx, be.cy, be.rotation);
+		sig = sig.join(",");
+		if (G._sphereSig === sig) return G._sphereCache;          // only recomputed when our objects change
+		G._sphereSig = sig;
+		var box = new THREE.Box3();
+		G.group.updateMatrixWorld(true);
+		G.group.children.forEach(function (c) { if (c.visible) box.expandByObject(c); });
+		G._sphereCache = box.isEmpty() ? null : box.getBoundingSphere(new THREE.Sphere());
+		return G._sphereCache;
+	};
+	// Qgis2threejs builds its orthographic camera from the canvas size at that moment and never updates the
+	// frustum when the window is resized - a camera built while the window was still being laid out (or before
+	// a resize) draws everything squashed. The frustum follows the canvas; the visible height is kept.
+	G._fixOrthoAspect = function () {
+		var cam = window.app && app.camera;
+		if (!cam || !cam.isOrthographicCamera || !(app.width > 0) || !(app.height > 0)) return false;
+		var hw = app.width / 10, hh = app.height / 10, oldH = cam.top - cam.bottom;
+		if (Math.abs(cam.right - hw) < 1e-6 && Math.abs(cam.top - hh) < 1e-6) return false;
+		var vis = oldH / (cam.zoom || 1);                  // what is seen top to bottom now
+		cam.left = -hw; cam.right = hw; cam.top = hh; cam.bottom = -hh;
+		if (vis > 0) cam.zoom = (2 * hh) / vis;
+		cam.updateProjectionMatrix();
+		return true;
+	};
+	G._hookOrthoResize = function () {
+		if (!window.app || typeof app.setCanvasSize !== "function" || app._q2t4OrthoResize) return;
+		app._q2t4OrthoResize = true;
+		var orig = app.setCanvasSize;
+		app.setCanvasSize = function () {
+			var r = orig.apply(this, arguments);
+			if (G._fixOrthoAspect()) app.render();
+			return r;
+		};
+	};
+	G._hookNearFar = function () {
+		if (!window.app || typeof app.adjustCameraNearFar !== "function" || app._q2t4NearFar) return;
+		app._q2t4NearFar = true;
+		var orig = app.adjustCameraNearFar;
+		app.adjustCameraNearFar = function () {
+			var M = window.Q2T4, ours = null, s = app.scene;
+			try { ours = M && M._ourSphere ? M._ourSphere() : null; } catch (e) { ours = null; }
+			if (!ours || !s || typeof s.boundingSphere !== "function") return orig.apply(this, arguments);
+			var base = s.boundingSphere(), flag = s.sphereNeedsUpdate;
+			var merged = (base && base.radius >= 0) ? base.clone().union(ours) : ours.clone();
+			s._boundingSphere = merged;                               // what the original sizes near / far from
+			s.sphereNeedsUpdate = false;
+			try { return orig.apply(this, arguments); }
+			finally { s._boundingSphere = base; s.sphereNeedsUpdate = flag; }
+		};
+	};
+
+	// ------------------------------------------------------------ batching (collars, drillhole pipes ...)
+	// Qgis2threejs draws every sphere, cylinder and joint as a mesh of its own: a drillhole layer is thousands of
+	// draw calls, which is what slows the view. A layer's meshes that share one geometry and one material are
+	// drawn as a single InstancedMesh instead. The originals stay in the layer, hidden: Qgis2threejs' picking
+	// (its object list, which ignores visibility) and its own bookkeeping keep working on them.
+	G.batchOn = true;
+	G.BATCH_MIN = 8;                 // fewer meshes than this sharing a geometry: left as they are
+	G._batchPending = {};
+	G._batchTimer = null;
+
+	G._batchSig = function (L) {
+		var p = L.properties || {};
+		return (L.objects ? L.objects.length : 0) + ":" + (p.objType || "") + ":" + L.objectGroup.id;
+	};
+
+	// Batching draws a layer's repeated objects as instances: that needs WebGL 2 or the instanced-arrays extension
+	// (and three.js' Matrix4.invert). The Qt5 WebKit view of QGIS 3 has neither: nothing is batched there, and
+	// nothing is tried again and again
+	G._canBatch = function () {
+		if (G._canBatchV !== undefined) return G._canBatchV;
+		var r = window.app && app.renderer, ok = false;
+		if (!r) return false;
+		try {
+			var gl = r.getContext();
+			ok = !!(window.THREE && THREE.InstancedMesh && THREE.Matrix4.prototype.invert && gl &&
+				((typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext) ||
+				 gl.getExtension("ANGLE_instanced_arrays")));
+		} catch (e) { ok = false; }
+		G._canBatchV = ok;
+		return ok;
+	};
+
+	G.unbatchLayer = function (L) {
+		var grp = L && L.objectGroup;
+		if (!grp) return;
+		grp.children.slice().forEach(function (c) {
+			if (c.userData && c.userData.q2t4Batch) { grp.remove(c); if (c.dispose) c.dispose(); }
+		});
+		grp.traverse(function (o) { if (o.userData && o.userData.q2t4Hidden) { o.visible = true; delete o.userData.q2t4Hidden; } });
+		L._q2t4Batches = [];
+		L._q2t4BatchSig = null;
+	};
+
+	G.batchLayer = function (L) {
+		var grp = L && L.objectGroup;
+		if (!grp || !G._canBatch()) return 0;
+		G.unbatchLayer(L);
+		grp.updateMatrixWorld(true);
+		var inv = grp.matrixWorld.clone().invert(), buckets = {}, keys = [];
+		grp.traverse(function (o) {
+			if (!o.isMesh || o.isInstancedMesh || o.isSkinnedMesh || !o.geometry || !o.material) return;
+			if (Array.isArray(o.material) || !o.visible) return;
+			var k = o.geometry.uuid + "|" + o.material.uuid;
+			if (!buckets[k]) { buckets[k] = []; keys.push(k); }
+			buckets[k].push(o);
+		});
+		var made = [], m = new THREE.Matrix4();
+		keys.forEach(function (k) {
+			var list = buckets[k];
+			if (list.length < G.BATCH_MIN) return;
+			var im = new THREE.InstancedMesh(list[0].geometry, list[0].material, list.length);
+			for (var i = 0; i < list.length; i++) {
+				m.multiplyMatrices(inv, list[i].matrixWorld);
+				im.setMatrixAt(i, m);
+				list[i].visible = false;
+				list[i].userData.q2t4Hidden = true;
+			}
+			im.instanceMatrix.needsUpdate = true;
+			im.computeBoundingSphere();
+			if (im.computeBoundingBox) im.computeBoundingBox();
+			im.name = "q2t4batch";
+			im.userData.q2t4Batch = true;
+			im.raycast = function () { };            // picking goes to the hidden originals
+			grp.add(im);
+			made.push(im);
+		});
+		L._q2t4Batches = made;
+		L._q2t4BatchSig = G._batchSig(L);
+		return made.length;
+	};
+
+	// before each render: a layer whose objects changed (built, rebuilt, more features streamed in) is batched
+	// again once it has been quiet for 300 ms
+	G._batchTick = function () {          // (the render hook calls this: the camera check rides along)
+		try { G._camSane(); } catch (e) { /* never block a render */ }
+		if (!G.batchOn || !window.app || !app.scene || !app.scene.mapLayers || !G._canBatch()) return;
+		var any = false;
+		for (var lid in app.scene.mapLayers) {
+			var L = app.scene.mapLayers[lid];
+			if (!L || !L.objectGroup || !L.objects || L.objects.length < G.BATCH_MIN) continue;
+			var lost = (L._q2t4Batches || []).some(function (b) { return b.parent !== L.objectGroup; });
+			if (L._q2t4BatchSig !== G._batchSig(L) || lost) { G._batchPending[lid] = true; any = true; }
+		}
+		if (!any) return;
+		if (G._batchTimer) window.clearTimeout(G._batchTimer);
+		G._batchTimer = window.setTimeout(function () {
+			G._batchTimer = null;
+			var ids = Object.keys(G._batchPending);
+			G._batchPending = {};
+			ids.forEach(function (lid) {
+				var L = app.scene.mapLayers[lid];
+				if (L) { try { G.batchLayer(L); } catch (e) { if (window.console) console.warn("q2t4 batch", e); } }
+			});
+			if (ids.length) app.render();
+		}, 300);
+	};
+
+	G.setBatching = function (on) {
+		G.batchOn = !!on;
+		for (var lid in app.scene.mapLayers) {
+			var L = app.scene.mapLayers[lid];
+			if (!L || !L.objectGroup) continue;
+			if (on) G.batchLayer(L); else G.unbatchLayer(L);
+		}
+		app.render();
+		return G.batchOn;
+	};
+
+	// A camera that has gone non-finite (seen after the first 3D window of a fresh QGIS, opened on an empty
+	// project: the camera sat on its target, so its direction was 0/0) stays NaN for good - every view button
+	// works relative to it and the view is blank. Put it back over the scene before drawing.
+	G._camSane = function () {
+		var cam = app.camera, c = app.controls;
+		if (!cam || !c || !c.target) return false;
+		var p = cam.position, t = c.target;
+		var posOk = isFinite(p.x) && isFinite(p.y) && isFinite(p.z) && isFinite(t.x) && isFinite(t.y) && isFinite(t.z) &&
+			p.distanceToSquared(t) > 1e-12;
+		if (posOk && isFinite(cam.near) && isFinite(cam.far)) return false;
+		if (posOk) {                         // only near / far went bad: keep the view, size them from the distance
+			var dd = Math.max(p.distanceTo(t), 1);
+			cam.near = cam.isOrthographicCamera ? 0 : dd / 1000;
+			cam.far = dd * 100;
+			cam.updateProjectionMatrix();
+			if (window.console) console.warn("q2t4: camera near / far were not finite - reset");
+			return true;
+		}
+		var u = app.scene.userData || {}, be = u.baseExtent || {width: 1000};
+		var box = new THREE.Box3();
+		try { box = app.scene.boundingBox(); } catch (e) { box.makeEmpty(); }
+		if (G.group) { try { box.union(new THREE.Box3().setFromObject(G.group)); } catch (e) { /* ignore */ } }
+		var ctr = new THREE.Vector3(), size = new THREE.Vector3();
+		if (finiteBox(box)) { box.getCenter(ctr); box.getSize(size); }
+		var d = Math.max(size.length(), be.width || 0, 100);
+		t.copy(ctr);
+		cam.up.set(0, 0, 1);
+		p.set(ctr.x, ctr.y - d * 0.7, ctr.z + d * 0.7);
+		cam.lookAt(t);
+		if (cam.isOrthographicCamera) { cam.zoom = 1; cam.near = 0; }
+		else { cam.near = d / 1000; }
+		cam.far = d * 100;
+		cam.updateProjectionMatrix();
+		if (c.saveState) c.saveState();
+		if (c.update) { try { c.update(); } catch (e) { /* ignore */ } }
+		if (window.console) console.warn("q2t4: camera was not finite - reset over the scene");
+		return true;
+	};
+
+	// the status bar's triangle count: the renderer's own count is for the last thing drawn, which is the axes
+	// widget or the north arrow (a few dozen triangles), not the scene
+	G._hookTriCount = function () {
+		var r = window.app && app.renderer;
+		if (!r || r._q2t4Tris) return;
+		r._q2t4Tris = true;
+		var orig = r.render;
+		r.render = function (scene) {
+			var out = orig.apply(this, arguments);
+			if (scene === app.scene && window.Q2T4) window.Q2T4._sceneTris = r.info.render.triangles;
+			return out;
+		};
+	};
+
+	G._hookBatch = function () {
+		if (!window.app || typeof app.render !== "function" || app._q2t4Batch) return;
+		app._q2t4Batch = true;
+		var orig = app.render;
+		app.render = function () {
+			try { if (window.Q2T4 && window.Q2T4._batchTick) window.Q2T4._batchTick(); } catch (e) { /* never block a render */ }
+			return orig.apply(this, arguments);
+		};
+	};
+
+	// After the 3D window opens: Qgis2threejs frames only its own layers, so with no QGIS layer shown the view
+	// can start where none of our objects are (or with them behind the camera). Nothing drawn -> frame ours.
+	G.ensureInView = function () {
+		try {
+			var box = new THREE.Box3();                       // our shown objects only (not Qgis2threejs' scene)
+			G.group.updateMatrixWorld(true);
+			for (var mk in (G.meshes || {})) {
+				var mo = G.meshes[mk].obj;
+				if (mo && mo.visible) box.expandByObject(mo);
+			}
+			for (var bk in (G.blocks || {})) {
+				var bo = G.blocks[bk].obj;
+				if (bo && bo.visible) box.expandByObject(bo);
+			}
+			for (var ok in (G.overlays || {})) {             // strings and other overlays count too
+				var oo = G.overlays[ok] && G.overlays[ok].obj;
+				if (oo && oo.visible && String(ok).indexOf("check:") !== 0) box.expandByObject(oo);
+			}
+			if (box.isEmpty()) return false;
+			var cam = app.camera;
+			cam.updateMatrixWorld(true);
+			var fr = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
+			if (fr.intersectsBox(box)) return false;      // something of ours is in view: leave the view alone
+			G.fitBox(box);
+			return true;
+		} catch (e) { return false; }
+	};
+
 	G.recentre = function (all) {
 		G.fitBox(visibleBox(!all));
+	};
+
+	// The orbit point as the screen shows it: when what sits in the middle of the view is far nearer or farther
+	// than the orbit point (the orbit point on the map plane below the data, for instance), the point on the
+	// view axis at that depth - otherwise null and the orbit point stays. A projection switch measures the
+	// visible height at the orbit point, so it has to sit where the content is or sizes jump.
+	G._viewAnchor = function (cam, ctl) {
+		var pos = cam.position, tgt = ctl.target;
+		var dir = new THREE.Vector3().subVectors(tgt, pos), d = dir.length();
+		if (!(d > 0)) return null;
+		dir.divideScalar(d);
+		var depth = NaN;
+		try {
+			var off = offsetOf(app.renderer.domElement);
+			var pk = G.pickInfo(off.left + app.width / 2, off.top + app.height / 2);
+			if (pk && pk.p) depth = new THREE.Vector3().subVectors(pk.p, pos).dot(dir);
+		} catch (e) { depth = NaN; }
+		if (!(depth > 0)) {                     // nothing under the centre: the middle of what is shown
+			var box = visibleBox(false);
+			if (box.isEmpty()) return null;
+			if (box.clone().expandByScalar(0.05 * box.getSize(new THREE.Vector3()).length()).containsPoint(tgt)) return null;
+			var c = box.getCenter(new THREE.Vector3());
+			depth = new THREE.Vector3().subVectors(c, pos).dot(dir);
+			if (!(depth > 0)) depth = pos.distanceTo(c);
+		}
+		if (!(depth > 0) || Math.abs(depth - d) <= 0.25 * Math.max(depth, d)) return null;
+		return pos.clone().addScaledVector(dir, depth);
+	};
+
+	// Qgis2threejs' own camera switch resets the view to the scene's initial camera position. Wrapped so
+	// switching projection keeps the camera position, orbit point and the apparent size of things at it:
+	// perspective distance d and orthographic zoom z show the same height h when h = 2 d tan(fov/2)
+	// = (top - bottom) / z.
+	G._wrapSwitchCamera = function () {
+		var orig = window.switchCamera;
+		if (typeof orig !== "function" || orig._q2t4v2) return;
+		var w = function (isOrtho) {
+			var cam = window.app && app.camera, ctl = window.app && app.controls;
+			if (!cam || !ctl || !!cam.isOrthographicCamera === !!isOrtho) {
+				var r0 = orig.apply(this, arguments);
+				G._applyZoomSpeed();
+				return r0;
+			}
+			var anchor = G._viewAnchor(cam, ctl);
+			if (anchor) { ctl.target.copy(anchor); cam.lookAt(anchor); }
+			var pos = cam.position.clone(), tgt = ctl.target.clone();
+			var d = pos.distanceTo(tgt);
+			var h = cam.isPerspectiveCamera ? 2 * d * Math.tan(cam.fov * Math.PI / 360)
+			                                : (cam.top - cam.bottom) / (cam.zoom || 1);
+			var r = orig.apply(this, arguments);
+			G._applyZoomSpeed();
+			if (!(h > 0) || !(d > 0)) return r;
+			try {
+				cam = app.camera;
+				ctl = app.controls;
+				if (cam.isOrthographicCamera) {
+					cam.position.copy(pos);
+					cam.zoom = (cam.top - cam.bottom) / h;
+				} else {
+					var nd = h / (2 * Math.tan(cam.fov * Math.PI / 360));
+					cam.position.copy(tgt).add(pos.sub(tgt).multiplyScalar(nd / d));
+				}
+				ctl.target.copy(tgt);
+				cam.lookAt(tgt);
+				cam.updateProjectionMatrix();
+				if (app.adjustCameraNearFar) app.adjustCameraNearFar();
+				app.updateControlsAndRender();
+				G._updateToolbar();
+			} catch (ex) { /* never break the camera switch itself */ }
+			return r;
+		};
+		w._q2t4 = true;
+		w._q2t4v2 = true;
+		window.switchCamera = w;
 	};
 
 	// Centre the view on the QGIS map: the orbit point goes to the centre of the area the scene
@@ -293,10 +839,61 @@
 		return true;
 	};
 
+	// The automatic "centre on the QGIS map" once the scene has been built (plugin.py): it used to move the
+	// camera several seconds after the window opened, after the view already showed the data - a zoom out (or
+	// onto an empty part of the map) out of nowhere. Now it only moves a view that shows nothing, and never
+	// one the user has already turned, zoomed or panned.
+	G._watchUserCamera = function () {
+		var c = window.app && app.controls;
+		if (!c || c._q2t4Start || !c.addEventListener) return;
+		c._q2t4Start = true;
+		c.addEventListener("start", function () { app._q2t4UserMoved = true; });
+	};
+
+	G._anythingInView = function () {
+		var cam = app.camera;
+		cam.updateMatrixWorld(true);
+		var fr = new THREE.Frustum().setFromProjectionMatrix(
+			new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
+		var b = new THREE.Box3();
+		function seen(o) {
+			if (!o || !o.visible) return false;
+			b.setFromObject(o);
+			return finiteBox(b) && fr.intersectsBox(b);
+		}
+		if (G.group) {
+			G.group.updateMatrixWorld(true);
+			for (var id in G.meshes) if (seen(G.meshes[id].obj)) return true;
+			for (var bid in G.blocks) if (seen(G.blocks[bid].obj)) return true;
+			for (var ok in (G.overlays || {})) if (String(ok).indexOf("check:") !== 0 && G.overlays[ok] && seen(G.overlays[ok].obj)) return true;
+		}
+		for (var lid in app.scene.mapLayers) {
+			var L = app.scene.mapLayers[lid];
+			if (L.visible && L.objectGroup && L.objects && L.objects.length && seen(L.objectGroup)) return true;
+		}
+		return false;
+	};
+
+	G.autoCentreOnMap = function () {
+		if (!sceneReady()) return "notready";
+		if (app._q2t4UserMoved) return "user";
+		if (G._anythingInView()) return "inview";
+		G.centreOnMap(false);
+		return "centred";
+	};
+
 	// Fit a world box keeping the view direction (perspective or orthographic camera);
 	// orbit point = box centre.
+	// a box from objects with a NaN or infinite coordinate (an empty geometry, a collar with no trace ...) would
+	// turn the camera NaN for good
+	function finiteBox(box) {
+		return !!box && !box.isEmpty() && isFinite(box.min.x) && isFinite(box.min.y) && isFinite(box.min.z) &&
+			isFinite(box.max.x) && isFinite(box.max.y) && isFinite(box.max.z);
+	}
+	G.finiteBox = finiteBox;
+
 	G.fitBox = function (box) {
-		if (!box || box.isEmpty()) return false;
+		if (!finiteBox(box)) return false;
 		var c = new THREE.Vector3(), s = new THREE.Vector3();
 		box.getCenter(c);
 		box.getSize(s);
@@ -327,7 +924,7 @@
 	// Plan view fitted to a world box: the whole footprint on screen, north up (map rotation kept),
 	// orbit point = box centre. Used for "Zoom to layer objects" in Qgis2threejs' layer list.
 	G.fitPlan = function (box) {
-		if (!box || box.isEmpty() || !sceneReady()) return false;
+		if (!finiteBox(box) || !sceneReady()) return false;
 		var c = new THREE.Vector3(), s = new THREE.Vector3();
 		box.getCenter(c);
 		box.getSize(s);
@@ -443,6 +1040,7 @@
 		var skip = [G.sectionFrame, G.queryObj, G.digObj];
 		function visibleChain(o) {      // visible, and not a helper (section frame, query box, rubber band)
 			if (o.name === "edges") return false;
+			if (o.material && o.material.visible === false) return false;     // a ghost (snapping only) or hidden
 			for (var q = o; q; q = q.parent) if (!q.visible || skip.indexOf(q) >= 0) return false;
 			return true;
 		}
@@ -508,7 +1106,23 @@
 		return best < Infinity ? {t: best, p: o.clone().addScaledVector(d, best), id: bestId, cls: bestC, instance: bestK} : null;
 	}
 
-	G.pickInfo = function (clientX, clientY) {
+	// the object groups of Qgis2threejs point / line layers (collar spheres, drillhole pipes and lines): graphics
+	// drawn for data, which snapping doesn't land on (only on the data's own nodes)
+	function q2tGraphicGroups() {
+		var gs = [];
+		if (app.scene && app.scene.mapLayers) for (var id in app.scene.mapLayers) {
+			var L = app.scene.mapLayers[id];
+			if (L && L.objectGroup && (L.type === "point" || L.type === "line")) gs.push(L.objectGroup);
+		}
+		return gs;
+	}
+	function inGroups(o, gs) {
+		for (var q = o; q; q = q.parent) if (gs.indexOf(q) >= 0) return true;
+		return false;
+	}
+	// opts.noGraphics: leave out drawn points / lines / pipes (what snapping must not land on)
+	G.pickInfo = function (clientX, clientY, opts) {
+		var noG = !!(opts && opts.noGraphics), gs = noG ? q2tGraphicGroups() : null;
 		var off = offsetOf(app.renderer.domElement), cam = app.camera;
 		var sx = clientX - off.left, sy = clientY - off.top;
 		var v = new THREE.Vector2((sx / app.width) * 2 - 1, -(sy / app.height) * 2 + 1);
@@ -517,7 +1131,7 @@
 		var ray = new THREE.Raycaster();
 		ray.setFromCamera(v, cam);
 		var targets = app.scene.visibleObjects(false).filter(function (o) {
-			return !(o.material && o.material.type === "MeshLineMaterial");
+			return !(o.material && o.material.type === "MeshLineMaterial") && !(noG && inGroups(o, gs));
 		});
 		for (var id in G.meshes) {
 			if (G.meshes[id].obj.visible) targets.push(G.meshes[id].obj.getObjectByName("faces"));
@@ -526,7 +1140,7 @@
 		for (var i = 0; i < hits.length; i++) {
 			if (G.insideSection(hits[i].point)) { surf = hits[i]; break; }   // ignore clipped-away geometry
 		}
-		var line = linePick(sx, sy, cam);
+		var line = noG ? null : linePick(sx, sy, cam);
 		// a line wins if it is in front of what is hit, or up to 1 m behind it (channels on drive walls,
 		// holes through a block face). Inside a section the block's cut face isn't drawn, so lines
 		// in the slab show through and beat blocks outright.
@@ -580,8 +1194,8 @@
 	// Shift), which in a section view moves the view towards / away from you. Swap them:
 	// right-drag pans in the screen plane (as in Micromine), Shift+right-drag across the ground.
 	G.panScreen = true;
-	// While a string-editing / wireframing tool is on, the left button picks, so the right button rotates
-	// (Shift / Ctrl + right-drag pans, wheel zooms). Qgis2threejs 2.x's OrbitControls map buttons to
+	// While a string-editing / wireframing tool is on, the left button picks; the right button still pans
+	// (Ctrl / Shift + right-drag rotates, wheel zooms). Qgis2threejs 2.x's OrbitControls map buttons to
 	// handlers by button number, 3.x's map them to actions.
 	G.syncToolControls = function () {
 		var c = app.controls;
@@ -589,35 +1203,74 @@
 		var on = !!((G.edit && G.edit.active) || (G.tri && G.tri.active) || (G.tdel && G.tdel.active));
 		if (on && !app._q2t4MB) {
 			app._q2t4MB = {LEFT: c.mouseButtons.LEFT, MIDDLE: c.mouseButtons.MIDDLE, RIGHT: c.mouseButtons.RIGHT};
-			var M = THREE.MOUSE || {};
-			if ("_onPointerDown" in c) c.mouseButtons = {LEFT: -1, MIDDLE: app._q2t4MB.MIDDLE, RIGHT: M.ROTATE !== undefined ? M.ROTATE : 0};
-			else c.mouseButtons = {LEFT: 2, MIDDLE: app._q2t4MB.MIDDLE, RIGHT: -1};
+			c.mouseButtons = {LEFT: -1, MIDDLE: app._q2t4MB.MIDDLE, RIGHT: app._q2t4MB.RIGHT};   // right: pan, as always
 		} else if (!on && app._q2t4MB) {
 			c.mouseButtons = app._q2t4MB;
 			app._q2t4MB = null;
 		}
 	};
+	// Ctrl + left-drag rotates the view while a tool has the left button (Shift + click adds to a selection).
+	G.toolsActive = function () { return !!((G.edit && G.edit.active) || (G.tri && G.tri.active) || (G.tdel && G.tdel.active) || (G.sd && G.sd.active) || (G.ld && G.ld.active)); };
+	// Ctrl + left-drag always rotates about the usual centre of the view, tools on or not. (three.js' orbit controls
+	// turn a Ctrl / Shift drag of the rotate button into a pan, and a Ctrl drag of the pan button into a rotate - so
+	// for this drag the left button is given the pan action, which Ctrl turns into a plain rotate.)
+	// QGIS 3 / WebKit has no pointer events, and Qgis2threejs 2.x's orbit controls (three.js r110, changed by
+	// Qgis2threejs) match the left button by number and always pan on Ctrl + left: there the Ctrl + left press is
+	// taken before they see it and they get a plain left press instead (the button set to rotate for the drag).
+	if (!window._q2t4CtrlOrbit2) {
+		window._q2t4CtrlOrbit2 = true;
+		var downEv = window.PointerEvent ? "pointerdown" : "mousedown", upEv = window.PointerEvent ? "pointerup" : "mouseup";
+		window.addEventListener(downEv, function (ev) {
+			var c = window.app && app.controls;
+			if (!c || !c.mouseButtons || ev.button !== 0 || !(ev.ctrlKey || ev.metaKey) || ev.shiftKey) return;
+			if (!app.renderer || ev.target !== app.renderer.domElement) return;
+			if (ev._q2t4Plain) return;                   // (the plain press made below)
+			var M = window.Q2T4, toolHasLeft = !!(app._q2t4MB && M && M.toolsActive && M.toolsActive());
+			var restore = toolHasLeft ? -1 : (app._q2t4MB ? app._q2t4MB.LEFT : c.mouseButtons.LEFT);
+			app._q2t4CtrlDrag2 = {LEFT: restore};
+			if (window.PointerEvent) {
+				c.mouseButtons.LEFT = THREE.MOUSE.PAN;
+				return;
+			}
+			ev.stopPropagation();                        // QGIS 3: the controls never see the Ctrl press ...
+			ev.preventDefault();
+			c.mouseButtons.LEFT = app._q2t4MB ? app._q2t4MB.LEFT : (c.mouseButtons.LEFT >= 0 ? c.mouseButtons.LEFT : 0);
+			var e2 = document.createEvent("MouseEvents");    // ... but a plain left press, which they rotate on
+			e2.initMouseEvent("mousedown", true, true, window, ev.detail, ev.screenX, ev.screenY, ev.clientX, ev.clientY,
+				false, ev.altKey, false, false, 0, null);
+			e2._q2t4Plain = true;
+			ev.target.dispatchEvent(e2);
+		}, true);
+		window.addEventListener(upEv, function () {
+			var c = window.app && app.controls;
+			if (c && app._q2t4CtrlDrag2) {
+				c.mouseButtons.LEFT = app._q2t4CtrlDrag2.LEFT;
+				app._q2t4CtrlDrag2 = null;
+			}
+		}, true);
+	}
 	G.onButtonDown = function (e) {
 		if (e.button === 2 && app.controls && G.panScreen) app.controls.screenSpacePanning = !e.shiftKey;
 	};
 
 	G.hookApp = function () {
-		if (app._q2t4HookV >= 2) { G._hookButtons(); return; }
-		var first = !app._q2t4Hooked;
+		if (app._q2t4HookV >= 3) { G._hookButtons(); return; }
+		var el = app.renderer.domElement, older = app._q2t4HookV === 2;   // hooked by an older QGeo 3D: upgrade
 		app._q2t4Hooked = true;
-		app._q2t4HookV = 2;
+		app._q2t4HookV = 3;
 
-		if (first || !app._q2t4OrigClicked) {
-			app._q2t4OrigClicked = app._q2t4OrigClicked || app.canvasClicked;
-		}
-		var origClicked = app._q2t4OrigClicked;
+		app._q2t4OrigClicked = app._q2t4OrigClicked || app.canvasClicked;
+		// the click hook asks the current page code each time (a re-inject changes it without a re-hook)
 		app.canvasClicked = function (e) {
 			var M = window.Q2T4;
-			if (M && M.onCanvasClicked && M.onCanvasClicked(e)) return;
-			return origClicked.apply(this, arguments);
+			if (M && M.canvasClickedHook) return M.canvasClickedHook(this, arguments);
+			return app._q2t4OrigClicked.apply(this, arguments);
 		};
+		// Qgis2threejs' own double-click flies the camera to the point; with our recentre on top the two
+		// camera moves fight (the view spins). Ours is the only one.
+		if (app.eventListener && app.eventListener.dblclick) el.removeEventListener("dblclick", app.eventListener.dblclick);
+		if (older) { G._hookButtons(); return; }      // the listeners below are there already
 
-		var el = app.renderer.domElement;
 		el.addEventListener("dblclick", function (e) {
 			var M = window.Q2T4;
 			if (M && M.onDblClick) M.onDblClick(e);
@@ -631,6 +1284,14 @@
 			var M = window.Q2T4;
 			if (M && M.onKeyDown) M.onKeyDown(e);
 		}, true);
+	};
+
+	// A click in the 3D view: ours first; Qgis2threejs' own click popup is off (QGeo 3D's Query shows
+	// attributes); its distance measure, once started, still takes its clicks
+	G.canvasClickedHook = function (self, args) {
+		var e = args[0];
+		if (G.onCanvasClicked && G.onCanvasClicked(e)) return;
+		if (app.measure && app.measure.isActive) return app._q2t4OrigClicked.apply(self, args);
 	};
 
 	// --- event handlers (return true = handled, Q2T default suppressed)
@@ -661,6 +1322,16 @@
 			else if (e.button === 2) G.stopMeasure();
 			return true;
 		}
+		if (G.pmeas && G.pmeas.active) {
+			if (e.button === 0) G.pmeasClick(e.clientX, e.clientY);
+			else if (e.button === 2) G.pmeasUndo();
+			return true;
+		}
+		if (G.plan && G.plan.active) {
+			if (e.button === 0) G.planClick(e.clientX, e.clientY);
+			else if (e.button === 2) G.stopPlanPick();
+			return true;
+		}
 		if (G.queryMode && !G.dig.active && G.pickMode !== "orbit") {
 			if (e.button === 0) G.queryAt(e.clientX, e.clientY);
 			return true;
@@ -682,6 +1353,10 @@
 	};
 
 	G.onDblClick = function (e) {
+		clearTimeout(app._clickTimer);          // no single-click action (object popup) after a double-click
+		if (app.measure && app.measure.isActive) return;
+		if (G.pmeas && G.pmeas.active) return;  // measuring a path: no recentre
+		if (G.plan && G.plan.active) return;    // planning holes: no recentre
 		if (G.dig.active) { G.digFinish(); return; }
 		var p = G.pick(e.clientX, e.clientY);
 		if (p) { G._setOrbit(p); app.cleanView(); }
@@ -689,9 +1364,22 @@
 
 	G.onMouseMove = function (e) {
 		if (G.dig.active) G.digHover(e.clientX, e.clientY);
-		if (G.meas && G.meas.active && G.meas.pts.length && G.meas.pts.length < 3) {
+		if (G.pmeas && G.pmeas.active && !G._btnDown) {
+			var ps = G.snapAt(e.clientX, e.clientY);
+			G.pmeas.hover = ps ? ps.p : null;
+			G.pmeas.hoverKind = ps ? ps.kind : null;
+			G.pmeasRedraw();
+		}
+		if (G.plan && G.plan.active && !G._btnDown) {
+			var qs = G.snapAt(e.clientX, e.clientY);
+			G.plan.hover = qs ? qs.p : null;
+			G.plan.hoverKind = qs ? qs.kind : null;
+			G.planRedraw();
+		}
+		if (G.meas && G.meas.active && G.meas.pts.length < 3 && !G._btnDown) {
 			var hs = G.snapAt(e.clientX, e.clientY);
 			G.meas.hover = hs ? hs.p : null;
+			G.meas.hoverKind = hs ? hs.kind : null;
 			G.measRedraw();
 		}
 		// QtWebKit has no MouseEvent.buttons (undefined): track the buttons ourselves
@@ -702,6 +1390,17 @@
 		if (e["_q2t_onKeyDown"]) return;
 		e["_q2t_onKeyDown"] = true;
 		var k = e.keyCode;
+		if (G.pmeas && G.pmeas.active) {            // measuring a path: Backspace / Ctrl+Z, Esc, S
+			var ae1 = document.activeElement, typing = ae1 && /^(INPUT|TEXTAREA|SELECT)$/.test(ae1.tagName);
+			if (!typing && ((k === 8 && !e.ctrlKey && !e.altKey) || ((e.ctrlKey || e.metaKey) && k === 90))) {
+				G.pmeasUndo(); e.preventDefault(); e.stopPropagation();
+				if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+				return;
+			}
+			if (k === 27) { G.stopPathMeasure(); e.preventDefault(); e.stopPropagation(); return; }
+			if (k === 83 && !e.ctrlKey && !e.altKey && !typing) { G.toggleSnap(); e.preventDefault(); e.stopPropagation(); return; }
+			if (!typing && !e.ctrlKey && !e.altKey && !e.metaKey && /^[A-Z]$/.test(String.fromCharCode(k)) && !(k === 73 && e.shiftKey)) return;   // no tool keys (Shift+I info ok)
+		}
 		// Ctrl+Z and Backspace: undo (the last click of what is in progress, else the last finished edit);
 		// Ctrl+Y / Ctrl+Shift+Z redo. Backspace never deletes - Delete does.
 		var bksp = k === 8 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
@@ -739,18 +1438,24 @@
 				return;
 			}
 		}
-		if (k === 83 && !e.ctrlKey && !e.altKey && (G.dig.active || (G.meas && G.meas.active) || (G.tri && G.tri.active))) {
-			G.toggleSnap(); e.preventDefault(); e.stopPropagation(); return;                    // S
+		if ((k === 83 || k === 84) && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {   // S snap / T trace, any time
+			var ae2 = document.activeElement;
+			if (!(ae2 && /^(INPUT|TEXTAREA|SELECT)$/.test(ae2.tagName))) {
+				if (k === 83) G.toggleSnap(); else G.setTrace();
+				e.preventDefault(); e.stopPropagation();
+				if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+				return;
+			}
 		}
 		if (G.tri && G.tri.active) { G._triKey(e); return; }
 		if (G.dig.active) {
-			if (k === 84 && !e.ctrlKey) { G.setTrace(); e.preventDefault(); e.stopPropagation(); return; }   // T
 			if (k === 13) { G.digFinish(); e.preventDefault(); e.stopPropagation(); }          // Enter
 			else if (k === 46) { e.preventDefault(); e.stopPropagation(); }        // Delete: nothing to delete mid-string
 			else if (k === 27) { G.digCancel(); e.preventDefault(); e.stopPropagation(); }     // Esc
 			return;
 		}
 		if (G.meas && G.meas.active && k === 27) { G.stopMeasure(); return; }
+		if (G.plan && G.plan.active && k === 27) { G.stopPlanPick(); return; }
 		if (G.pickMode && k === 27) G.cancelPick();
 		else if (k === 27 && G.queryMode) G.clearQuery();
 	};
@@ -773,6 +1478,10 @@
 		app.camera.updateMatrixWorld();
 		if (!G.dig.snapOn) return freePoint(clientX, clientY);       // S: snapping off
 		var mode = G.dig.snapMode || "all";
+		if (sn.drill && mode !== "surface" && mode !== "string") {   // drillholes: always the end of an interval
+			var de = drillEndAt(clientX, clientY, sx, sy, sn.tol);
+			if (de) return de;
+		}
 		if (mode === "node") {                                         // vertices only
 			var nv = vertexSnapAt(sx, sy, sn.tol) || wireVertexAt(sx, sy, sn.tol);
 			return nv || freePoint(clientX, clientY);
@@ -782,7 +1491,7 @@
 			return sv || stringLineAt(sx, sy, sn.tol) || freePoint(clientX, clientY);
 		}
 		if (mode === "surface") {                                      // surfaces only
-			var sp = G.pick(clientX, clientY);
+			var spi = G.pickInfo(clientX, clientY, {noGraphics: true}), sp = spi && spi.p;
 			if (sp) {
 				var sg2 = G.sectionGeom();
 				if (sg2) sp = new THREE.Plane().setFromNormalAndCoplanarPoint(sg2.n, sg2.C).projectPoint(sp, new THREE.Vector3());
@@ -809,7 +1518,7 @@
 				if (d < bestD) { bestD = d; best = {p: v.clone(), kind: kind}; }
 			}
 		}
-		if (sn.drill) {                                          // Qgis2threejs line / point layers (desurveyed drillholes ...)
+		if (sn.drill && !drillEndsShown()) {                     // Qgis2threejs line / point layers, when no interval ends are shown
 			var q2b = nearestOf(q2tLayerSnapWorld(), sx, sy, bestD, "drill");
 			if (q2b) best = {p: q2b.p, kind: "drill"};
 		}
@@ -821,10 +1530,11 @@
 
 		var g = G.sectionGeom(), plane = null;
 		if (g && sn.section) plane = new THREE.Plane().setFromNormalAndCoplanarPoint(g.n, g.C);
+		else if (sn.section && !(G.ld && G.ld.active)) plane = levelPlane();    // a horizontal section: its RL
 
 		// 2. surfaces (DEM, layers, wireframes) inside the slab
 		if (sn.surface) {
-			var p = G.pick(clientX, clientY);
+			var pi = G.pickInfo(clientX, clientY, {noGraphics: true}), p = pi && pi.p;
 			if (p) {
 				if (plane) p = plane.projectPoint(p, new THREE.Vector3());   // onto section plane
 				return {p: p, kind: "surface"};
@@ -837,6 +1547,94 @@
 		}
 		return null;
 	};
+
+	// The end of a drillhole interval (from / to depth) for a click on or near a drillhole: on an interval tube,
+	// the nearest interval end of that hole; else the nearest interval end within a generous radius. Those come
+	// before survey stations of the trace, points along the line or the tube surface.
+	function drillEndAt(clientX, clientY, sx, sy, tol) {
+		var ends = [];
+		for (var name in G.overlays) {
+			if (name.indexOf("drill") !== 0) continue;
+			var ov = G.overlays[name], tb = G.tubes[name];
+			var shown = ov.obj.visible || (tb && tb.obj.visible);       // (its tubes shown: its ends snap too)
+			if (!shown || !ov.snap || !ov.snap.length) continue;
+			ends.push(overlaySnapWorld(ov));
+		}
+		var pipes = q2tPipes();                          // interval layers Qgis2threejs draws as pipes
+		if (pipes.ends.length) ends.push(pipes.ends);
+		if (!ends.length) return null;
+		var v = new THREE.Vector3(), best = null, bd, i, j, w;
+		// 1. clicked on an interval tube / pipe: the nearest interval end to the point hit (same hole)
+		var tubes = pipes.meshes.slice();
+		for (var tn in G.tubes) if (G.tubes[tn].obj.visible) tubes.push(G.tubes[tn].obj);
+		if (tubes.length) {
+			var hits = rayAt(clientX, clientY).intersectObjects(tubes, true);
+			for (var h = 0; h < hits.length && !best; h++) {
+				var hp = hits[h].point;
+				if (G.sectionPlanes.length && !G.insideSection(hp)) continue;
+				bd = Infinity;
+				for (j = 0; j < ends.length; j++) {
+					w = ends[j];
+					for (i = 0; i < w.length; i += 3) {
+						v.set(w[i], w[i + 1], w[i + 2]);
+						var d3 = v.distanceToSquared(hp);
+						if (d3 < bd) { bd = d3; best = {p: v.clone(), kind: "drill"}; }
+					}
+				}
+			}
+			if (best) return best;
+		}
+		// 2. near a drillhole on screen: the nearest interval end within 2.5 x the snap tolerance
+		var r = Math.max(tol * 2.5, 24);
+		bd = r * r;
+		for (j = 0; j < ends.length; j++) {
+			w = ends[j];
+			for (i = 0; i < w.length; i += 3) {
+				v.set(w[i], w[i + 1], w[i + 2]);
+				if (G.sectionPlanes.length && !G.insideSection(v)) continue;
+				var q = v.clone().project(app.camera);
+				if (q.z > 1) continue;
+				var px = (q.x + 1) / 2 * app.width, py = (1 - q.y) / 2 * app.height;
+				var d = (px - sx) * (px - sx) + (py - sy) * (py - sy);
+				if (d < bd) { bd = d; best = {p: v.clone(), kind: "drill"}; }
+			}
+		}
+		return best;
+	}
+	G._drillEndAt = drillEndAt;
+	// any sample / interval ends shown (QGeo drillholes, or interval layers drawn as pipes)
+	function drillEndsShown() {
+		for (var name in G.overlays) {
+			if (name.indexOf("drill") !== 0) continue;
+			var ov = G.overlays[name], tb = G.tubes[name];
+			if ((ov.obj.visible || (tb && tb.obj.visible)) && ov.snap && ov.snap.length) return true;
+		}
+		return q2tPipes().meshes.length > 0;
+	}
+	// Qgis2threejs line layers drawn as pipes (a cylinder per segment - for interval layers, one per interval): the
+	// cylinders, and their ends (the interval ends) in world coordinates
+	function q2tPipes() {
+		var out = {meshes: [], ends: null}, pts = [];
+		if (!app.scene || !app.scene.mapLayers) { out.ends = new Float32Array(0); return out; }
+		var v = new THREE.Vector3();
+		for (var id in app.scene.mapLayers) {
+			var L = app.scene.mapLayers[id];
+			if (!L || !L.visible || L.type !== "line" || !L.objectGroup) continue;
+			L.objectGroup.updateMatrixWorld(true);
+			L.objectGroup.traverse(function (o) {
+				// (a batched layer draws its pipes as one instanced mesh and keeps the originals, hidden: those count)
+				if (!o.isMesh || o.isInstancedMesh || !o.geometry || (o.geometry.type || "").indexOf("Cylinder") < 0) return;
+				if (!o.visible && !(o.userData && o.userData.q2t4Hidden)) return;
+				out.meshes.push(o);
+				for (var k = 0; k < 2; k++) {
+					v.set(Q2T_CYL_ENDS[k][0], Q2T_CYL_ENDS[k][1], Q2T_CYL_ENDS[k][2]).applyMatrix4(o.matrixWorld);
+					pts.push(v.x, v.y, v.z);
+				}
+			});
+		}
+		out.ends = new Float32Array(pts);
+		return out;
+	}
 
 	// string vertices and drillhole interval ends within tol px (every visible line overlay)
 	function vertexSnapAt(sx, sy, tol, only) {
@@ -913,15 +1711,19 @@
 	};
 
 	// snapping off: on the section plane, else on the plane through the orbit point facing the camera
+	function levelPlane() {
+		var lv = G.levelGeom && G.levelGeom();
+		return lv && G.level.enabled !== false ? new THREE.Plane(new THREE.Vector3(0, 0, 1), -lv.z) : null;
+	}
 	function freePoint(clientX, clientY) {
-		var g = G.sectionGeom(), plane;
+		var g = G.sectionGeom(), plane = g ? null : levelPlane();
 		if (g) plane = new THREE.Plane().setFromNormalAndCoplanarPoint(g.n, g.C);
-		else {
+		else if (!plane) {
 			var dir = new THREE.Vector3(); app.camera.getWorldDirection(dir);
 			plane = new THREE.Plane().setFromNormalAndCoplanarPoint(dir, app.controls ? app.controls.target : new THREE.Vector3());
 		}
 		var hit = rayAt(clientX, clientY).ray.intersectPlane(plane, new THREE.Vector3());
-		return hit ? {p: hit, kind: g ? "section" : "free"} : null;
+		return hit ? {p: hit, kind: g || levelPlane() ? "section" : "free"} : null;
 	}
 
 	// nearest wireframe vertex within tol px (world positions cached per mesh transform)
@@ -969,14 +1771,14 @@
 	G.setTrace = function (on) {
 		G.dig.trace = (on === undefined) ? !G.dig.trace : !!on;
 		G.dig.events.push({type: "traceToggled", on: G.dig.trace});
-		status(G.dig.trace ? "Trace on: two clicks on one string follow it; two clicks on a surface follow the surface (T toggles)"
+		status(G.dig.trace ? "Trace on: two clicks on one string or drillhole follow it; two clicks on a surface follow the surface (T toggles)"
 			: "Trace off (T toggles)", 3000);
 		return G.dig.trace;
 	};
 	G.traceItems = [];
 	G.setTraceItems = function (spec) {
 		G.traceItems = (spec.items || []).map(function (it) {
-			return {id: it.id, closed: !!it.closed, w: it.pts.map(function (p) { return G.mapToWorld(p[0], p[1], p[2]); })};
+			return editItem(it);
 		});
 	};
 	function traceIndex(p) {
@@ -986,8 +1788,98 @@
 		}
 		return null;
 	}
-	// points strictly between a and b: along a string they both lie on, or draped on the surface
+	// ---- tracing along drillholes: segment graphs of the drillhole sources (QGeo 3D drillholes and the
+	// Qgis2threejs line layers: lines, or pipes = one cylinder per segment), cached per source
+	function vkey(v) { return Math.round(v.x * 100) + "," + Math.round(v.y * 100) + "," + Math.round(v.z * 100); }
+	function objSegments(o, add) {
+		var g = o.geometry;
+		if (!o.visible || !g) return;
+		var m = o.matrixWorld, a, b, i;
+		if (o.isMesh && (g.type || "").indexOf("Cylinder") >= 0) {               // a pipe segment
+			add(new THREE.Vector3(0, 0.5, 0).applyMatrix4(m), new THREE.Vector3(0, -0.5, 0).applyMatrix4(m), o);
+			return;
+		}
+		if (!(o.isLine || o.isLineSegments) || !g.attributes || !g.attributes.position) return;
+		var pos = g.attributes.position, idx = g.index, n = idx ? idx.count : pos.count;
+		var at = function (k) { var j = idx ? idx.getX(k) : k; return new THREE.Vector3(pos.getX(j), pos.getY(j), pos.getZ(j)).applyMatrix4(m); };
+		if (o.isLineSegments) for (i = 0; i + 1 < n; i += 2) add(at(i), at(i + 1));
+		else for (i = 0; i + 1 < n; i++) { a = a || at(i); b = at(i + 1); add(a, b); a = b; }
+	}
+	function segGraph(root, cacheOn, key) {
+		if (cacheOn._q2t4Graph && cacheOn._q2t4GraphKey === key) return cacheOn._q2t4Graph;
+		var nb = {}, pt = {}, obj = {}, count = 0;
+		root.updateMatrixWorld(true);
+		root.traverse(function (o) {
+			if (count > 300000) return;
+			objSegments(o, function (a, b, mesh) {
+				var ka = vkey(a), kb = vkey(b);
+				if (ka === kb) return;
+				pt[ka] = a; pt[kb] = b;
+				if (mesh) { obj[ka + "|" + kb] = mesh; obj[kb + "|" + ka] = mesh; }
+				(nb[ka] = nb[ka] || []).push(kb);
+				(nb[kb] = nb[kb] || []).push(ka);
+				count++;
+			});
+		});
+		var gph = {nb: nb, pt: pt, obj: obj};
+		cacheOn._q2t4Graph = gph; cacheOn._q2t4GraphKey = key;
+		return gph;
+	}
+	function drillGraphs() {
+		var out = [];
+		for (var name in G.overlays) {
+			if (name.indexOf("drill") !== 0) continue;
+			var ov = G.overlays[name];
+			if (!ov.obj.visible) continue;
+			ov.obj.updateMatrixWorld(true);
+			out.push(segGraph(ov.obj, ov, ov.obj.matrixWorld.elements.join(",")));
+		}
+		if (app.scene && app.scene.mapLayers) {
+			for (var id in app.scene.mapLayers) {
+				var L = app.scene.mapLayers[id];
+				if (!L || !L.visible || L.type !== "line" || !L.objectGroup) continue;
+				L.objectGroup.updateMatrixWorld(true);
+				var c = L.objectGroup.children, k2 = c.length + ":" + (c[0] ? c[0].matrixWorld.elements.join(",") : "");
+				out.push(segGraph(L.objectGroup, L, k2));
+			}
+		}
+		return out;
+	}
+	// the vertices strictly between a and b along the drillhole they both lie on (fewest segments)
+	function drillPath(a, b) {
+		var gs = drillGraphs();
+		// the graph vertex at p (snap positions went through float32: allow a tiny difference)
+		var at = function (gr, p) {
+			var k0 = vkey(p);
+			if (gr.nb[k0]) return k0;
+			var best = null, bd = 1e-4;
+			for (var kk in gr.pt) { var d = gr.pt[kk].distanceToSquared(p); if (d < bd) { bd = d; best = kk; } }
+			return best;
+		};
+		for (var g = 0; g < gs.length; g++) {
+			var nb = gs[g].nb, pt = gs[g].pt, ka = at(gs[g], a), kb = ka && at(gs[g], b);
+			if (!ka || !kb || ka === kb) continue;
+			var prev = {}, q = [ka], head = 0, seen = 0;
+			prev[ka] = null;
+			while (head < q.length && !(kb in prev) && seen < 200000) {
+				var cur = q[head++], ns = nb[cur];
+				seen++;
+				for (var i = 0; i < ns.length; i++) if (!(ns[i] in prev)) { prev[ns[i]] = cur; q.push(ns[i]); }
+			}
+			if (!(kb in prev)) continue;
+			var path = [], k = prev[kb];
+			while (k !== null && k !== ka) { path.push(pt[k].clone()); k = prev[k]; }
+			return path.reverse();
+		}
+		return null;
+	}
+
+	// points strictly between a and b: along a string they both lie on, along a drillhole, or draped on the surface
 	function tracePath(a, ak, b, bk) {
+		if (ak === "drill" && bk === "drill") {
+			var dp = drillPath(a, b);
+			if (dp) return {pts: dp, kind: "drill"};
+		}
 		var ia = traceIndex(a), ib = traceIndex(b);
 		if (ia && ib && ia[0] === ib[0] && ia[1] !== ib[1]) {
 			var it = G.traceItems[ia[0]], w = it.w, n = w.length, i = ia[1], j = ib[1], out = [], k;
@@ -1048,11 +1940,13 @@
 		var mk = o.getObjectByName("marker");
 		setGeom(mk, h ? [h.p] : []);
 		if (h) mk.material.color.set(SNAP_COLORS[h.kind] || "#ffffff");
+		snapMark(o, h ? h.p : null, h ? h.kind : null, d.active, "#b6ff00");    // lime square on the node it snaps to
 		o.visible = d.active;
 		render();
 	};
 
 	G.startDigitise = function (snapOpts) {
+		if (G.plan && G.plan.active && G.stopPlanPick) G.stopPlanPick();
 		if (G.tdel && G.tdel.active) G.stopTriDelete();
 		if (snapOpts) for (var k in snapOpts) G.dig.snap[k] = snapOpts[k];
 		if (G.queryMode) G.setQueryMode(false);
@@ -1141,12 +2035,42 @@
 
 	G.setQueryMode = function (on) {
 		G.queryMode = !!on;
-		if (on) { G.stopDigitise(); G.cancelPick(); }
+		if (on) {                                   // query takes the clicks: every other click tool off
+			G.stopDigitise(); G.cancelPick();
+			if (G.edit && G.edit.active && G.stopEdit) G.stopEdit();
+			if (G.meas && G.meas.active) G.stopMeasure();
+			if (G.pmeas && G.pmeas.active) G.stopPathMeasure();
+			if (G.tri && G.tri.active && G.stopTriangles) G.stopTriangles();
+			if (G.tdel && G.tdel.active && G.stopTriDelete) G.stopTriDelete();
+			G.q2tMeasWait = false;
+		}
 		app.renderer.domElement.style.cursor = on ? "help" : (G.dig.active ? "crosshair" : "");
 		if (!on) G.clearQuery();
 		G._updateToolbar();
-		status(on ? "Query: click an object to see its attributes (Esc clears)" : "", on ? 0 : 1);
+		status(on ? queryHint() : "", on ? 0 : 1);
 	};
+
+	// what Query may hit: null = anything clicked; else only the layer picked in the layer list
+	// {meshes: [our wireframe ids], js: [Qgis2threejs layer ids], blocks: [block model ids], label}
+	G.queryOnly = null;
+	function queryHint() {
+		var q = G.queryOnly;
+		if (!q) return "Query: click an object to see its attributes (Esc clears)";
+		return q.label ? "Query: only " + q.label + " - click it to see its attributes (Esc clears)"
+					   : "Query: only the selected layer - pick one in the layer list";
+	}
+	G.setQueryOnly = function (spec) {
+		G.queryOnly = spec || null;
+		if (G.queryMode) status(queryHint(), 0);
+	};
+	function queryAllowed(obj) {
+		var q = G.queryOnly;
+		if (!q) return true;
+		var ow = hitOwner(obj);
+		if (ow.mesh !== undefined) return (q.meshes || []).map(String).indexOf(String(ow.mesh)) >= 0;
+		if (ow.layerId !== undefined) return (q.js || []).map(String).indexOf(String(ow.layerId)) >= 0;
+		return false;
+	}
 
 	// owner of a raycast hit: our wireframe id, or a Qgis2threejs layer id
 	function hitOwner(obj) {
@@ -1168,18 +2092,32 @@
 										: (cam.top - cam.bottom) / cam.zoom / app.height;
 		// surfaces only (meshes): lines/points are tested in Python with a pixel tolerance
 		var targets = [];
-		app.scene.visibleObjects(false).forEach(function (o) { if (o.isMesh && !(o.material && o.material.isMeshLineMaterial)) targets.push(o); });
-		for (var id in G.meshes) if (G.meshes[id].obj.visible) targets.push(G.meshes[id].obj.getObjectByName("faces"));
+		app.scene.visibleObjects(false).forEach(function (o) { if (o.isMesh && !(o.material && o.material.isMeshLineMaterial) && queryAllowed(o)) targets.push(o); });
+		for (var id in G.meshes) if (G.meshes[id].obj.visible && (!G.queryOnly || (G.queryOnly.meshes || []).map(String).indexOf(String(id)) >= 0))
+			targets.push(G.meshes[id].obj.getObjectByName("faces"));
 		var hits = ray.intersectObjects(targets), hit = null;
 		for (var i = 0; i < hits.length; i++) {
 			if (G.insideSection(hits[i].point)) {
-				var ow = hitOwner(hits[i].object);
-				hit = {p: [hits[i].point.x, hits[i].point.y, hits[i].point.z], t: hits[i].distance,
+				var ow = hitOwner(hits[i].object), hp = hits[i].point, so = hits[i].object, pipe = false;
+				if (so && so.isMesh && ((so.geometry && so.geometry.type) || "").indexOf("Cylinder") >= 0) {
+					// a Pipe / Cone interval: its axis point (the interval line), not the skin of the tube
+					hp = new THREE.Line3(new THREE.Vector3(0, 0.5, 0).applyMatrix4(so.matrixWorld),
+						new THREE.Vector3(0, -0.5, 0).applyMatrix4(so.matrixWorld)).closestPointToPoint(hp, true, new THREE.Vector3());
+					pipe = true;
+				}
+				else if (so && so.isMesh && ow.layerId !== undefined && app.scene.mapLayers[ow.layerId] &&
+						 app.scene.mapLayers[ow.layerId].type === "point") {
+					// a sphere / box / cylinder drawn at a point (a collar ...): the point it stands for, not its
+					// skin - Python looks the feature up within a pixel tolerance of that point
+					hp = new THREE.Vector3().setFromMatrixPosition(so.matrixWorld);
+				}
+				hit = {p: [hp.x, hp.y, hp.z], t: hits[i].distance, pipe: pipe,
 					   mesh: ow.mesh === undefined ? null : ow.mesh, jsLayerId: ow.layerId === undefined ? null : ow.layerId};
 				break;
 			}
 		}
 		var blk = blockPick(ray.ray);
+		if (blk && G.queryOnly && (G.queryOnly.blocks || []).map(String).indexOf(String(blk.id)) < 0) blk = null;
 		if (blk && (!hit || blk.t < hit.t)) {
 			hit = {p: [blk.p.x, blk.p.y, blk.p.z], t: blk.t, mesh: null, jsLayerId: null,
 				   block: blk.id, cls: blk.cls, instance: blk.instance};
@@ -1215,7 +2153,14 @@
 	// called from Python: html for the panel; highlight = [[x,y,z] map coords] or null; point = [x,y,z] map
 	G.showQueryResult = function (htmlStr, highlight, point) {
 		var g = ensureQueryObj();
-		setGeom(g.getObjectByName("hl"), highlight ? highlight.map(function (q) { return G.mapToWorld(q[0], q[1], q[2]); }) : []);
+		setGeom(g.getObjectByName("hl"), []);
+		var old = g.getObjectByName("sel");
+		if (old) g.remove(old);
+		if (highlight && highlight.length) {               // the queried object, selected (Micromine look)
+			var w = highlight.map(function (q) { return G.mapToWorld(q[0], q[1], q[2]); }), pairs = [];
+			for (var i = 1; i < w.length; i++) pairs.push(w[i - 1], w[i]);
+			if (pairs.length) g.add(selGroup(pairs, pipesFor(pairs)));
+		}
 		if (point) setGeom(g.getObjectByName("pt"), [G.mapToWorld(point[0], point[1], point[2])]);
 		G._showQueryPanel(htmlStr);
 		render();
@@ -1225,6 +2170,8 @@
 		if (G.queryObj) {
 			setGeom(G.queryObj.getObjectByName("hl"), []);
 			setGeom(G.queryObj.getObjectByName("pt"), []);
+			var sel = G.queryObj.getObjectByName("sel");
+			if (sel) G.queryObj.remove(sel);
 		}
 		var el = document.getElementById("q2t4-query");
 		if (el) el.style.display = "none";
@@ -1251,6 +2198,7 @@
 				"#q2t4-query table{border-collapse:collapse}#q2t4-query td{padding:1px 6px 1px 0;vertical-align:top;word-break:break-word}" +
 				"#q2t4-query td:last-child{max-width:220px}#q2t4-query{overflow-x:hidden}" +
 				"#q2t4-query td:first-child{color:#9FB0BC}#q2t4-query .q2t4-q-note{color:#9FB0BC;margin-top:2px}" +
+				"#q2t4-query td.q2t4-q-g{color:#F2C12E;font-weight:600}" +
 				"#q2t4-query .q2t4-q-x{position:absolute;right:6px;top:2px;cursor:pointer;font-size:15px}";
 			document.head.appendChild(st);
 			(document.getElementById("view") || document.body).appendChild(el);
@@ -1275,6 +2223,19 @@
 		G.setHud();
 	};
 	G.toolbarVisible = false;          // the in-view bar is only a fallback for when the native toolbar fails
+	G.logoOn = true;           // QGeo 3D logo bottom left, opposite the X Y Z axes (bottom right)
+	G.setLogo = function (on) { G.logoOn = !!on; G.setHud(); };
+	var LOGO_H = 92;           // height of the logo box: the plan inset sits above it when both are bottom left
+	var LOGO_SVG = "<svg width='64' height='64' viewBox='6 6 52 52' aria-hidden='true'><g stroke='#16212B' stroke-width='1.1' stroke-linejoin='round'><polygon points='32.0,10.0 51.1,21.0 32.0,32.0' fill='#F6CF6A' /><polygon points='51.1,21.0 51.1,43.0 32.0,32.0' fill='#E2A72E' /><polygon points='51.1,43.0 32.0,54.0 32.0,32.0' fill='#A9690F' /><polygon points='32.0,54.0 12.9,43.0 32.0,32.0' fill='#C9861A' /><polygon points='12.9,43.0 12.9,21.0 32.0,32.0' fill='#E9B443' /><polygon points='12.9,21.0 32.0,10.0 32.0,32.0' fill='#FADB86' /></g><polygon points='23.0,7.0 41.0,17.4 41.0,57.4 23.0,47.0' fill='#E8341C' fill-opacity='0.16' stroke='#F0472E' stroke-width='1.8' stroke-linejoin='round'/><line x1='23.0' y1='26.80' x2='41.0' y2='37.20' stroke='#F0472E' stroke-width='1.2' stroke-dasharray='2.2 2'/></svg>";
+	var LOGO_SVG_DARK = LOGO_SVG.split("stroke='#16212B'").join("stroke='#F6CF6A'");
+	// dark scene background (Scene settings ▸ background colour): the logo's outlines and name in gold
+	function bgDark() {
+		try {
+			if (!app.renderer || app.renderer.getClearAlpha() === 0) return false;     // the light sky
+			var c = new THREE.Color(); app.renderer.getClearColor(c);
+			return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.45;
+		} catch (e) { return false; }
+	}
 
 	function hudRoot() {
 		var el = document.getElementById("q2t4-hud");
@@ -1286,7 +2247,12 @@
 				"#q2t4-hud .chip{position:absolute;left:8px;display:inline-flex;align-items:center;gap:8px;padding:5px 12px;" +
 				"background:rgba(22,33,43,.92);border:1px solid #F0472E;border-radius:999px;color:#E6EBEF;font:12px Consolas,'JetBrains Mono',monospace;z-index:20}" +
 				"#q2t4-hud .chip i{width:8px;height:8px;border-radius:50%;background:#F0472E;display:inline-block}" +
-				"#q2t4-hud .inset{position:absolute;left:8px;z-index:20;border:1px solid #2A3742;border-radius:8px;overflow:hidden;background:#16212B}";
+				"#q2t4-hud .inset{position:absolute;left:8px;z-index:20;border:1px solid #2A3742;border-radius:8px;overflow:hidden;background:#16212B}" +
+				"#q2t4-hud .logo{position:absolute;left:16px;bottom:16px;width:128px;z-index:19;pointer-events:none;user-select:none;" +
+				"display:flex;flex-direction:column;align-items:center;opacity:.92}" +
+				"#q2t4-hud .logo b{margin-top:2px;font:600 13px 'Segoe UI',Arial,sans-serif;letter-spacing:.5px;color:#16212B;" +
+				"text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 2px #fff}" +
+				"#q2t4-hud .logo.dark b{color:#F6CF6A;text-shadow:0 0 3px #000,0 0 3px #000}";
 			document.head.appendChild(st);
 		}
 		el = document.createElement("div");
@@ -1303,7 +2269,7 @@
 		var chip = G.chipOn && G.hud.chip;
 		if (chip) out += "<div class='chip' style='top:" + top + "px'><i></i>" + G.hud.chip.replace(/</g, "&lt;") + "</div>";
 		var ins = G.hud.inset;
-		if (G.insetOn && ins && ((ins.items && ins.items.length) || ins.line)) {
+		if (G.insetOn && ins && ins.line) {            // only with a section line: it is the section's plan window
 			var xs = [], ys = [], items = ins.items || [];
 			(ins.slab || []).forEach(function (p) { xs.push(p[0]); ys.push(p[1]); });
 			if (xs.length) {
@@ -1337,9 +2303,12 @@
 				}
 			}
 			svg += "<text x='8' y='14' fill='#9FB0BC' font-size='10' font-family='sans-serif'>N &#8593;</text></svg>";
-			var pos = G.insetPos === "tl" ? "top:" + (top + (chip ? 34 : 0)) + "px" : "bottom:8px";
+			var pos = G.insetPos === "tl" ? "top:" + (top + (chip ? 34 : 0)) + "px" :
+				"bottom:" + (G.logoOn ? 16 + LOGO_H + 8 : 8) + "px";
 			out += "<div class='inset' style='" + pos + "'>" + svg + "</div>";
 		}
+		if (G.logoOn) out += bgDark() ? "<div class='logo dark'>" + LOGO_SVG_DARK + "<b>QGeo 3D</b></div>" :
+			"<div class='logo'>" + LOGO_SVG + "<b>QGeo 3D</b></div>";
 		el.innerHTML = out;
 	};
 
@@ -1403,7 +2372,26 @@
 		var mode = G.dig.active ? "String" : (G.pickMode === "orbit" ? "Orbit point" : (G.queryMode ? "Query" : "Navigate"));
 		var c = G.cursor;
 		return JSON.stringify({c: c ? [c.m.x, c.m.y, c.m.z] : null, src: c ? c.src : null, mode: mode,
-			tris: app.renderer.info.render.triangles, events: G.takeEvents()});
+			tris: G.sceneTris(), events: G.takeEvents()});
+	};
+	// Triangles in the view: the renderer's count of the last scene frame where it has one (WebGL 2 / Qgis2threejs
+	// 3.x), else counted from the visible meshes (Qgis2threejs 2.x renders so that count stays 0). Counted at
+	// most once a second.
+	G.sceneTris = function () {
+		if (G._sceneTris) return G._sceneTris;
+		var now = Date.now();
+		if (G._triCount !== undefined && now - (G._triCountAt || 0) < 1000) return G._triCount;
+		var n = 0;
+		try {
+			app.scene.traverseVisible(function (o) {
+				if (!o.isMesh || !o.geometry) return;
+				var g = o.geometry, t = g.index ? g.index.count / 3 : (g.attributes && g.attributes.position ? g.attributes.position.count / 3 : 0);
+				n += o.isInstancedMesh ? t * o.count : t;
+			});
+		} catch (e) { n = 0; }
+		G._triCount = Math.round(n);
+		G._triCountAt = now;
+		return G._triCount;
 	};
 	G.gpuInfo = function () {
 		var gl = app.renderer.getContext(), ext = gl.getExtension("WEBGL_debug_renderer_info");
@@ -1693,6 +2681,19 @@
 		if (G.overlays[name]) { G.overlays[name].obj.visible = visible; render(); }
 	};
 
+	// A ghost overlay is not drawn but still snapped to: an import whose QGIS layer is drawn in 3D by
+	// Qgis2threejs, with QGeo 3D's copy kept for snapping (digitising, measuring, Trace).
+	G.setOverlayGhost = function (name, on) {
+		var ov = G.overlays[name];
+		if (!ov) return;
+		ov.ghost = !!on;
+		ov.obj.traverse(function (o) {
+			var ms = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+			ms.forEach(function (m) { m.visible = !on; });
+		});
+		render();
+	};
+
 	function overlaySnapWorld(ov) {
 		if (ov.snapWorld) return ov.snapWorld;
 		ov.obj.updateMatrixWorld(true);
@@ -1816,6 +2817,68 @@
 		render();
 	};
 
+	// ------------------------------------------------- horizontal section (level plan)
+	// spec: {rl (map z), width (map units), enabled, showFrame} - a horizontal slab RL +/- width/2, drawn as a frame
+	// over the scene. The panel sends one section at a time: this or the vertical one (G.setSection).
+	G.setLevel = function (spec) {
+		G.level = spec || null;
+		G.updateSection();
+		if (G.updateGrid) G.updateGrid();
+		render();
+	};
+	G.levelGeom = function () {
+		var s = G.level;
+		if (!s || !sceneReady() || !G.group) return null;
+		var u = app.scene.userData;
+		return {z: G.mapToWorld(u.baseExtent.cx, u.baseExtent.cy, s.rl).z, half: s.width / 2 * (u.zScale || 1)};
+	};
+	G._levelFrame = function (lv) {
+		if (G.levelFrame) {
+			G.levelFrame.parent && G.levelFrame.parent.remove(G.levelFrame);
+			G.levelFrame.geometry.dispose();
+			G.levelFrame = null;
+		}
+		if (!lv || G.level.showFrame === false) return;
+		var b = app.scene.boundingBox ? app.scene.boundingBox(true) : new THREE.Box3();
+		var own = visibleBox(false);                    // wireframes, blocks and overlays reach past the DEM
+		if (own && !own.isEmpty()) b.union(own);
+		if (b.isEmpty()) return;
+		var x0 = b.min.x, x1 = b.max.x, y0 = b.min.y, y1 = b.max.y;
+		var pts = [new THREE.Vector3(x0, y0, lv.z), new THREE.Vector3(x1, y0, lv.z),
+			new THREE.Vector3(x1, y1, lv.z), new THREE.Vector3(x0, y1, lv.z)];
+		G.levelFrame = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
+			new THREE.LineBasicMaterial({color: "#1c7ee8"}));
+		G.levelFrame.name = "q2t4 level frame";
+		app.scene.add(G.levelFrame);
+	};
+	// look straight down on the level (plan view), keeping the zoom
+	G.viewLevel = function () {
+		var lv = G.levelGeom();
+		G.setView("plan");
+		if (!lv) return;
+		var cam = app.camera, t = app.controls.target, d = lv.z - t.z;
+		t.z += d;
+		cam.position.z = Math.max(cam.position.z + d, lv.z + lv.half + 1);
+		cam.lookAt(t);
+		if (G.updateGrid) G.updateGrid();
+		app.updateControlsAndRender();
+	};
+	// slide camera + target up / down by d map units (the level stepped)
+	G.shiftLevel = function (d) {
+		var zs = app.scene.userData.zScale || 1;
+		app.camera.position.z += d * zs;
+		app.controls.target.z += d * zs;
+		app.updateControlsAndRender();
+	};
+	// the RL in the middle of what's visible (map z) - a starting level
+	G.midRL = function () {
+		if (!sceneReady() || !G.group) return null;
+		var b = visibleBox(false);
+		if (!b || b.isEmpty()) b = app.scene.boundingBox ? app.scene.boundingBox(true) : null;
+		if (!b || b.isEmpty()) return null;
+		return G.worldToMap(new THREE.Vector3((b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, (b.min.z + b.max.z) / 2)).z;
+	};
+
 	// geometry of the current section in world coords (null if none)
 	G.sectionGeom = function () {
 		var s = G.section;
@@ -1842,9 +2905,15 @@
 				planes.push(new THREE.Plane().setFromNormalAndCoplanarPoint(g.u.clone().negate(), g.B));
 			}
 		}
+		var lv = G.levelGeom();
+		if (lv && G.level.enabled !== false) {          // horizontal section: keep RL - w/2 .. RL + w/2
+			planes.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), -(lv.z - lv.half)));
+			planes.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), lv.z + lv.half));
+		}
 		G.sectionPlanes = planes;
 		app.renderer.clippingPlanes = planes;
 		G.patchClipping();
+		G._levelFrame(lv);
 
 		// frame on the section's centre plane, spanning the visible z range
 		if (G.sectionFrame) {
@@ -2120,7 +3189,7 @@
 		egeom.computeBoundingSphere();
 		var lines = new THREE.LineSegments(egeom, new THREE.LineBasicMaterial({color: spec.edgeColor || "#1a1a1a"}));
 		lines.name = "edges";
-		lines.visible = G.edgesVisible && spec.edges !== "";
+		lines.visible = G.edgesVisible && spec.edges !== "" && !spec.noEdges;
 
 		var obj = new THREE.Group();
 		obj.name = spec.name || id;
@@ -2130,7 +3199,8 @@
 		obj.visible = (spec.visible === undefined) ? true : spec.visible;
 
 		// keep the spec without the big payloads
-		var meta = {name: spec.name, offset: spec.offset, color: spec.color, edgeColor: spec.edgeColor, opacity: opacity};
+		var meta = {name: spec.name, offset: spec.offset, color: spec.color, edgeColor: spec.edgeColor, opacity: opacity,
+		            noEdges: !!spec.noEdges};
 		G.meshes[id] = {obj: obj, spec: meta};
 		G.group.add(obj);
 		G.updateTransforms();
@@ -2157,7 +3227,7 @@
 
 	G.setEdgesVisible = function (visible) {
 		G.edgesVisible = visible;
-		for (var id in G.meshes) G.meshes[id].obj.getObjectByName("edges").visible = visible;
+		for (var id in G.meshes) G.meshes[id].obj.getObjectByName("edges").visible = visible && !G.meshes[id].spec.noEdges;
 		render();
 	};
 
@@ -2169,9 +3239,14 @@
 		var m = G.meshes[id];
 		if (!m) return;
 		var faces = m.obj.getObjectByName("faces"), edges = m.obj.getObjectByName("edges");
-		if (style.color) faces.material.color.set(style.color);
-		if (style.edgeColor) edges.material.color.set(style.edgeColor);
+		if (style.color) { faces.material.color.set(style.color); m.spec.color = style.color; }
+		if (style.edgeColor) { edges.material.color.set(style.edgeColor); m.spec.edgeColor = style.edgeColor; }
+		if (style.edges !== undefined) {            // this wireframe's own triangle edges on / off
+			m.spec.noEdges = !style.edges;
+			edges.visible = G.edgesVisible && !!style.edges;
+		}
 		if (style.opacity !== undefined) {
+			m.spec.opacity = style.opacity;
 			faces.material.opacity = style.opacity;
 			faces.material.transparent = style.opacity < 1;
 			faces.material.depthWrite = style.opacity >= 1;
@@ -2303,8 +3378,9 @@
 		// view direction in map axes
 		var mx = d.x * Math.cos(-rot) - d.y * Math.sin(-rot), my = d.x * Math.sin(-rot) + d.y * Math.cos(-rot);
 		if (-d.z >= GRID_TOL) {
-			return {kind: "plan", al: "E", bl: "N", n: d, coord: fmtc(tm.z) + " " + ax("RL"),
-					w: function (a, b) { return G.mapToWorld(a, b, tm.z); },
+			var pz = G.level && G.level.enabled !== false ? G.level.rl : tm.z;     // on the level when one is cut
+			return {kind: "plan", al: "E", bl: "N", n: d, coord: fmtc(pz) + " " + ax("RL"),
+					w: function (a, b) { return G.mapToWorld(a, b, pz); },
 					ab: function (m) { return [m.x, m.y]; }};
 		}
 		var h = Math.sqrt(mx * mx + my * my);
@@ -2407,8 +3483,29 @@
 
 	// ================================================================ 0.9.3 tools
 	// ------------------------------------------------------------- labels
-	// G.setLabels(name, {items: [{p: [x, y, z] (map), text, color}], size, onSection}) - HTML text
-	// placed over the 3D view, re-placed when the camera moves. Overlapping labels are skipped.
+	// G.setLabels(name, {items: [{p: [x, y, z] (map), text, color}], size, priority, style}) - HTML text
+	// placed over the 3D view, re-placed when the camera moves. Sets with a higher priority are placed first;
+	// a label overlapping one already placed is skipped unless its style has overlap: true.
+	// style: {bold, halo (px), haloColor, box, boxColor, boxOpacity (0-1), overlap}
+	G._labelCss = function (st) {
+		if (!st) return {css: "text-shadow:0 0 3px #000,0 0 2px #000", wk: 0.62, pad: 0};
+		var css = st.bold ? "font-weight:bold;" : "", hw = Math.max(0, Math.min(8, +st.halo || 0)), hc = st.haloColor || "#000";
+		if (hw > 0) {
+			var sh = [], d = hw;
+			for (var a = 0; a < 16; a++) {
+				var t = a / 16 * 2 * Math.PI;
+				sh.push((Math.cos(t) * d).toFixed(1) + "px " + (Math.sin(t) * d).toFixed(1) + "px 0 " + hc);
+			}
+			sh.push("0 0 " + (hw + 1) + "px " + hc);
+			css += "text-shadow:" + sh.join(",") + ";";
+		}
+		if (st.box) {
+			var c = (st.boxColor || "#000000").replace("#", ""), op = st.boxOpacity == null ? 0.55 : +st.boxOpacity;
+			var r = parseInt(c.substr(0, 2), 16), g = parseInt(c.substr(2, 2), 16), b = parseInt(c.substr(4, 2), 16);
+			css += "background:rgba(" + r + "," + g + "," + b + "," + op.toFixed(2) + ");padding:0 3px;border-radius:2px;";
+		}
+		return {css: css, wk: st.bold ? 0.68 : 0.62, pad: st.box ? 6 : 0};
+	};
 	G.labelSets = G.labelSets || {};
 	G.setLabels = function (name, spec) {
 		if (!G.attach()) return false;
@@ -2418,7 +3515,8 @@
 			var it = spec.items[i];
 			items.push({w: G.mapToWorld(it.p[0], it.p[1], it.p[2]), text: String(it.text), color: it.color || "#ffffff"});
 		}
-		G.labelSets[name] = {items: items, size: spec.size || 11, visible: spec.visible !== false, map: spec.items};
+		G.labelSets[name] = {items: items, size: spec.size || 11, visible: spec.visible !== false, map: spec.items,
+			priority: spec.priority || 0, style: spec.style || null};
 		G.updateLabels();
 		return true;
 	};
@@ -2435,24 +3533,28 @@
 		}
 		var html = [], taken = [], cam = app.camera, W = app.width, H = app.height, v = new THREE.Vector3();
 		cam.updateMatrixWorld();
-		for (var name in G.labelSets) {
-			var s = G.labelSets[name];
+		var order = Object.keys(G.labelSets).sort(function (a, b) {
+			return (G.labelSets[b].priority || 0) - (G.labelSets[a].priority || 0);
+		});
+		for (var oi = 0; oi < order.length; oi++) {
+			var name = order[oi], s = G.labelSets[name];
 			if (!s.visible) continue;
+			var lc = G._labelCss(s.style), over = !!(s.style && s.style.overlap);
 			for (var i = 0; i < s.items.length && html.length < 3000; i++) {
 				var it = s.items[i];
 				if (G.sectionPlanes && G.sectionPlanes.length && !G.insideSection(it.w)) continue;
 				v.copy(it.w).project(cam);
 				if (v.z > 1 || v.x < -1.1 || v.x > 1.1 || v.y < -1.1 || v.y > 1.1) continue;
-				var x = (v.x + 1) / 2 * W, y = (1 - v.y) / 2 * H, w = it.text.length * s.size * 0.62, h = s.size + 3;
+				var x = (v.x + 1) / 2 * W, y = (1 - v.y) / 2 * H, w = it.text.length * s.size * lc.wk + lc.pad, h = s.size + 3;
 				var clash = false;
-				for (var k = 0; k < taken.length && !clash; k++) {
+				for (var k = 0; k < taken.length && !clash && !over; k++) {
 					var t = taken[k];
 					clash = x < t[0] + t[2] && x + w > t[0] && y - h < t[1] && y > t[1] - t[3];
 				}
 				if (clash) continue;
 				taken.push([x, y, w, h]);
 				html.push("<div style='position:absolute;left:" + (x + 4).toFixed(0) + "px;top:" + (y - h).toFixed(0) +
-					"px;color:" + it.color + ";font-size:" + s.size + "px;white-space:nowrap;text-shadow:0 0 3px #000,0 0 2px #000'>" +
+					"px;color:" + it.color + ";font-size:" + s.size + "px;white-space:nowrap;" + lc.css + "'>" +
 					it.text.replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</div>");
 			}
 		}
@@ -2503,6 +3605,153 @@
 		render();
 	};
 	G.setTubesVisible = function (name, on) { var t = G.tubes[name]; if (t) { t.obj.visible = !!on; render(); } };
+
+	// ------------------------------------------------------------- snap marker (measure tools)
+	// A hollow cyan square on the node the next click snaps to (drillhole, string, wireframe vertex,
+	// point-cloud dot); nothing extra on a free / surface / section point.
+	var SNAP_NODE = {drill: 1, strings: 1, wire: 1, cloud: 1, line: 1, block: 1};
+	var _snapTex = {};
+	function snapTex(col) {
+		col = col || "#00e5ff";
+		if (_snapTex[col]) return _snapTex[col];
+		var c = document.createElement("canvas");
+		c.width = c.height = 32;
+		var x = c.getContext("2d");
+		x.strokeStyle = "#000000"; x.lineWidth = 6; x.strokeRect(5, 5, 22, 22);      // dark rim: readable on any background
+		x.strokeStyle = col; x.lineWidth = 3; x.strokeRect(5, 5, 22, 22);
+		_snapTex[col] = new THREE.CanvasTexture(c);
+		return _snapTex[col];
+	}
+	// the feature a snapped node belongs to: the drillhole (all its segments) and the segments meeting
+	// at the node (the sample interval), or the string - world segments [a, b, ...]
+	function snapFeature(p, kind) {
+		if (!p) return null;
+		if (kind === "drill" && typeof drillGraphs === "function") {
+			var gs = drillGraphs(), k0 = vkey(p);
+			for (var g = 0; g < gs.length; g++) {
+				var gr = gs[g];
+				if (!gr.nb[k0]) continue;
+				gr.comp = gr.comp || {};
+				var ci = gr.comp[k0];
+				if (ci === undefined) {                           // the hole: connected segments, cached
+					gr.comps = gr.comps || [];
+					ci = gr.comps.length;
+					var segs = [], q = [k0], seen = {}, n = 0;
+					seen[k0] = 1;
+					while (q.length && n < 20000) {
+						var cur = q.pop(); gr.comp[cur] = ci; n++;
+						var ns = gr.nb[cur];
+						for (var i = 0; i < ns.length; i++) {
+							if (cur < ns[i]) segs.push(gr.pt[cur], gr.pt[ns[i]]);
+							if (!seen[ns[i]]) { seen[ns[i]] = 1; q.push(ns[i]); }
+						}
+					}
+					gr.comps.push(segs);
+				}
+				var near = [], pipes = [], nb0 = gr.nb[k0];
+				for (var j = 0; j < nb0.length; j++) {
+					near.push(gr.pt[k0], gr.pt[nb0[j]]);
+					var pm = gr.obj[k0 + "|" + nb0[j]];
+					if (pm) pipes.push(pm);
+				}
+				return {all: gr.comps[ci], near: near, pipes: pipes, key: g + ":" + k0};
+			}
+		}
+		if (kind === "strings" && G.traceItems) {
+			for (var t = 0; t < G.traceItems.length; t++) {
+				var w = G.traceItems[t].w;
+				for (var v = 0; v < w.length; v++) {
+					if (w[v].distanceToSquared(p) < 1e-6) {
+						var ss = [];
+						for (var u = 1; u < w.length; u++) ss.push(w[u - 1], w[u]);
+						return {all: ss, near: [], pipes: [], key: "s" + t};
+					}
+				}
+			}
+		}
+		return null;
+	}
+	// ---- selection look (as Micromine): the object in dark slate (pipes re-skinned, lines drawn over),
+	// small square grips on its vertices
+	var SEL_COL = "#3d4458";
+	var _gripTex = null;
+	function gripTex() {
+		if (_gripTex) return _gripTex;
+		var c = document.createElement("canvas");
+		c.width = c.height = 16;
+		var x = c.getContext("2d");
+		x.fillStyle = "#e8eef2"; x.fillRect(2, 2, 12, 12);
+		x.fillStyle = SEL_COL; x.fillRect(3, 3, 10, 10);
+		_gripTex = new THREE.CanvasTexture(c);
+		return _gripTex;
+	}
+	// pairs: world segments [a, b, a, b ...]; pipes: Qgis2threejs pipe meshes of those segments
+	function selGroup(pairs, pipes) {
+		var g = new THREE.Group();
+		g.name = "sel";
+		if (pipes && pipes.length) {
+			var mat = new THREE.MeshPhongMaterial({color: SEL_COL, shininess: 30, polygonOffset: true,
+				polygonOffsetFactor: -2, polygonOffsetUnits: -2});
+			pipes.forEach(function (o) {
+				var c = new THREE.Mesh(o.geometry, mat);
+				o.updateMatrixWorld(true);
+				c.matrixAutoUpdate = false;
+				c.matrix.copy(o.matrixWorld).multiply(new THREE.Matrix4().makeScale(1.08, 1.002, 1.08));
+				c.renderOrder = 996;
+				g.add(c);
+			});
+		} else if (pairs.length) {
+			var l = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pairs),
+				new THREE.LineBasicMaterial({color: SEL_COL, depthTest: false}));
+			l.renderOrder = 997;
+			g.add(l);
+		}
+		var seen = {}, grips = [];
+		for (var i = 0; i < pairs.length && grips.length < 2000; i++) {
+			var k = vkey(pairs[i]);
+			if (!seen[k]) { seen[k] = 1; grips.push(pairs[i]); }
+		}
+		if (grips.length) {
+			var gp = new THREE.Points(new THREE.BufferGeometry().setFromPoints(grips), new THREE.PointsMaterial({map: gripTex(),
+				size: 9, sizeAttenuation: false, depthTest: false, transparent: true, color: 0xffffff}));
+			gp.renderOrder = 1000;
+			g.add(gp);
+		}
+		return g;
+	}
+	// pipes of the drillhole sources for world segments (to re-skin a queried interval)
+	function pipesFor(pairs) {
+		var out = [], gs = drillGraphs();
+		for (var i = 0; i + 1 < pairs.length; i += 2) {
+			var ka = vkey(pairs[i]), kb = vkey(pairs[i + 1]);
+			for (var g = 0; g < gs.length; g++) { var o = gs[g].obj[ka + "|" + kb]; if (o) { out.push(o); break; } }
+		}
+		return out;
+	}
+	function snapHighlight(grp, hover, kind, on, col) {
+		var f = on && hover ? snapFeature(hover, kind) : null, key = f ? f.key : "";
+		if (grp._hlKey === key) return;                    // same node: nothing to rebuild
+		grp._hlKey = key;
+		var old = grp.getObjectByName("sel");
+		if (old) grp.remove(old);
+		if (!f) return;
+		// a sample interval drawn as pipes: those pipes; else the whole object (drillhole trace, string)
+		grp.add(f.pipes.length ? selGroup(f.near, f.pipes) : selGroup(f.all, []));
+	}
+	// colour: cyan for the measure tools, lime for string digitising
+	function snapMark(grp, hover, kind, on, col) {
+		snapHighlight(grp, hover, kind, on, col);
+		var m = grp.getObjectByName("snapmark");
+		if (!m) {
+			m = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({map: snapTex(col), size: 18,
+				sizeAttenuation: false, depthTest: false, transparent: true, color: 0xffffff}));
+			m.name = "snapmark"; m.renderOrder = 1001; grp.add(m);
+		}
+		var show = !!(on && hover && SNAP_NODE[kind]);
+		m.geometry.dispose();
+		m.geometry = new THREE.BufferGeometry().setFromPoints(show ? [hover] : []);
+		m.visible = show;
+	}
 
 	// ------------------------------------------------------------- measure
 	G.meas = G.meas || {active: false, pts: [], obj: null};
@@ -2559,13 +3808,14 @@
 		var all = pts.slice();
 		if (G.meas.hover && pts.length && pts.length < 3) all.push(G.meas.hover);
 		line.geometry.dispose(); line.geometry = new THREE.BufferGeometry().setFromPoints(all.length >= 2 ? all : []);
-		pp.geometry.dispose(); pp.geometry = new THREE.BufferGeometry().setFromPoints(all);
+		pp.geometry.dispose(); pp.geometry = new THREE.BufferGeometry().setFromPoints(pts.length ? all : pts);
+		snapMark(o, G.meas.hover, G.meas.hoverKind, G.meas.active && pts.length < 3);
 		o.visible = G.meas.active;
-		var mp = all.map(function (p) { return G.worldToMap(p); });
+		var mp = (pts.length ? all : pts).map(function (p) { return G.worldToMap(p); });
 		var r = G.measureResult(mp), h = "";
 		if (r.n >= 2) {
-			h = "<b>A → B</b><br>length " + r.length.toFixed(2) + " m<br>horizontal " + r.horizontal.toFixed(2) +
-				" m<br>ΔRL " + (r.dz >= 0 ? "+" : "") + r.dz.toFixed(2) + " m<br>bearing " + r.bearing.toFixed(1) +
+			h = "<b>A → B</b><br>length " + fmtLen(r.length) + "<br>horizontal " + fmtLen(r.horizontal) +
+				"<br>ΔRL " + fmtLen(r.dz, true) + "<br>bearing " + r.bearing.toFixed(1) +
 				"°<br>plunge " + r.plunge.toFixed(1) + "°" + (r.plunge >= 0 ? " down" : " up");
 			if (r.dip !== undefined) h += "<br><b>plane A B C</b><br>dip " + r.dip.toFixed(1) + "° → " + r.dipDirection.toFixed(1) + "°" +
 				"<br>(" + r.dip.toFixed(0) + "/" + ("00" + r.dipDirection.toFixed(0)).slice(-3) + ")";
@@ -2575,6 +3825,8 @@
 		render();
 	};
 	G.startMeasure = function () {
+		if (G.plan && G.plan.active && G.stopPlanPick) G.stopPlanPick();
+		if (G.pmeas && G.pmeas.active) G.stopPathMeasure();
 		if (G.dig.active) G.stopDigitise();
 		if (G.queryMode) G.setQueryMode(false);
 		if (G.edit && G.edit.active) G.stopEdit();
@@ -2604,6 +3856,196 @@
 		}
 	};
 
+	// ------------------------------------------------------------- measure path (multi-point distance)
+	// Click points along a path (snapping like digitising): segment lengths in the view, total 3D and
+	// horizontal length, ΔRL; right-click / Backspace removes the last point; Esc ends.
+	G.pmeas = G.pmeas || {active: false, pts: [], hover: null, obj: null};
+	function pmeasEnsure() {
+		if (G.pmeas.obj && G.pmeas.obj.parent) return;
+		var grp = new THREE.Group();
+		grp.name = "q2t4 measure path";
+		var l = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: "#00e5ff", depthTest: false}));
+		l.name = "line"; l.renderOrder = 999; grp.add(l);
+		var h = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineDashedMaterial({color: "#00e5ff", dashSize: 3, gapSize: 2, depthTest: false}));
+		h.name = "hover"; h.renderOrder = 999; grp.add(h);
+		var p = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({color: "#00e5ff", size: 8, sizeAttenuation: false, depthTest: false}));
+		p.name = "pts"; p.renderOrder = 1000; grp.add(p);
+		app.scene.add(grp);
+		G.pmeas.obj = grp;
+	}
+	// The measure tools' unit: "auto" = the project's (m, then km from 1,000 m; ft, then mi from 5,280 ft), or one
+	// unit for everything: m, km, ft, yd, mi (lengths are in the project's units: mpu metres each).
+	G.measUnit = G.measUnit || "auto";
+	var M_PER = {m: 1, km: 1000, ft: 0.3048, yd: 0.9144, mi: 1609.344};
+	G.setMeasureUnit = function (u) {
+		G.measUnit = (u in M_PER) ? u : "auto";
+		if (G.meas && G.meas.active && G.measRedraw) G.measRedraw();
+		if (G.pmeas && G.pmeas.active && G.pmeasRedraw) G.pmeasRedraw();
+		return G.measUnit;
+	};
+	function mpu() { var s = G.hud && G.hud.scale; return (s && s.mpu) || (unit() === "ft" ? 0.3048 : 1); }
+	function fmtLen(v, signed) {   // v in the project's units
+		var u = G.measUnit, x, dec = 2;
+		if (u === "auto") {
+			if (unit() === "ft") { u = Math.abs(v) >= 5280 && !signed ? "mi" : "ft"; x = u === "mi" ? v / 5280 : v; }
+			else { u = Math.abs(v) >= 1000 && !signed ? "km" : "m"; x = u === "km" ? v / 1000 : v; }
+		} else x = v * mpu() / M_PER[u];
+		if (u === "km" || u === "mi") dec = 3;
+		return (signed && x >= 0 ? "+" : "") + x.toFixed(dec) + " " + u;
+	}
+	G.fmtLen = fmtLen;
+	G.pathMeasureResult = function (pts) {
+		// pts in map coordinates
+		var r = {n: pts.length, length: 0, horizontal: 0, segments: []};
+		for (var i = 1; i < pts.length; i++) {
+			var a = pts[i - 1], b = pts[i], dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, hz = Math.sqrt(dx * dx + dy * dy);
+			var L = Math.sqrt(hz * hz + dz * dz);
+			r.segments.push({length: L, horizontal: hz, dz: dz, bearing: (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360,
+				plunge: Math.atan2(-dz, hz) * 180 / Math.PI});
+			r.length += L; r.horizontal += hz;
+		}
+		if (pts.length >= 2) r.dz = pts[pts.length - 1].z - pts[0].z;
+		return r;
+	};
+	G.pmeasRedraw = function () {
+		pmeasEnsure();
+		var M = G.pmeas, o = M.obj, pts = M.pts;
+		var line = o.getObjectByName("line"), hov = o.getObjectByName("hover"), pp = o.getObjectByName("pts");
+		line.geometry.dispose(); line.geometry = new THREE.BufferGeometry().setFromPoints(pts.length >= 2 ? pts : []);
+		var hv = M.hover && pts.length ? [pts[pts.length - 1], M.hover] : [];
+		hov.geometry.dispose(); hov.geometry = new THREE.BufferGeometry().setFromPoints(hv);
+		if (hv.length) hov.computeLineDistances();
+		pp.geometry.dispose(); pp.geometry = new THREE.BufferGeometry().setFromPoints(M.hover && pts.length ? pts.concat([M.hover]) : pts);
+		snapMark(o, M.hover, M.hoverKind, M.active);
+		o.visible = M.active;
+		var all = M.hover && pts.length ? pts.concat([M.hover]) : pts;
+		var mp = all.map(function (p) { return G.worldToMap(p); });
+		var r = G.pathMeasureResult(mp), fixed = G.pathMeasureResult(pts.map(function (p) { return G.worldToMap(p); }));
+		// segment lengths half way along each segment
+		var items = [];
+		for (var i = 1; i < all.length && M.active; i++) {
+			var w = all[i - 1].clone().add(all[i]).multiplyScalar(0.5);
+			items.push({w: w, text: fmtLen(r.segments[i - 1].length), color: i < pts.length ? "#00e5ff" : "#9fefff"});
+		}
+		if (items.length) G.labelSets["~pmeas"] = {items: items, size: 12, visible: true,
+			map: items.map(function (it) { var q = G.worldToMap(it.w); return {p: [q.x, q.y, q.z]}; })};
+		else delete G.labelSets["~pmeas"];
+		G.updateLabels();
+		var h;
+		if (r.n >= 2) {
+			var last = r.segments[r.segments.length - 1];
+			h = "<b>Measure path</b> · " + r.n + " points<br>" +
+				"length <b>" + fmtLen(r.length) + "</b><br>horizontal " + fmtLen(r.horizontal) +
+				"<br>ΔRL " + fmtLen(r.dz, true) +
+				"<br><span style='color:#8fa3b0'>last segment</span> " + fmtLen(last.length) +
+				"<br>bearing " + last.bearing.toFixed(1) + "° · plunge " + Math.abs(last.plunge).toFixed(1) + "° " +
+				(last.plunge >= 0 ? "down" : "up");
+		} else h = "<b>Measure path</b><br>click points along the path (they snap like digitising)";
+		h += "<br><span style='color:#8fa3b0'>right-click / Backspace: remove last · Esc: end</span>";
+		measBox(M.active ? h : "");
+		M.last = fixed;
+		render();
+	};
+	G.startPathMeasure = function () {
+		if (G.plan && G.plan.active && G.stopPlanPick) G.stopPlanPick();
+		if (!G.attach()) return false;
+		if (G.dig.active) G.stopDigitise();
+		if (G.meas && G.meas.active) G.stopMeasure();
+		if (G.queryMode) G.setQueryMode(false);
+		if (G.edit && G.edit.active) G.stopEdit();
+		if (G.tri && G.tri.active && G.stopTriangles) G.stopTriangles();
+		G.q2tMeasWait = false;
+		G.pmeas.active = true; G.pmeas.pts = []; G.pmeas.hover = null;
+		app.renderer.domElement.style.cursor = "crosshair";
+		G.dig.events.push({type: "pathMeasureMode", active: true});
+		G.pmeasRedraw();
+		status("Measure path: click points · right-click / Backspace removes the last · Esc ends");
+		return true;
+	};
+	// ------------------------------------------------------------- drillhole planning: pick collars / targets
+	// Each left click (snapping like digitising: string vertices, wireframes / DEM, the section) sends a
+	// planPick event with the point; Python makes a planned hole from it. Right-click or Esc ends.
+	G.plan = G.plan || {active: false, what: "target", hover: null, obj: null};
+	function planEnsure() {
+		if (G.plan.obj && G.plan.obj.parent) return;
+		var grp = new THREE.Group();
+		grp.name = "q2t4 plan pick";
+		app.scene.add(grp);
+		G.plan.obj = grp;
+	}
+	G.planRedraw = function () {
+		planEnsure();
+		snapMark(G.plan.obj, G.plan.hover, G.plan.hoverKind || "surface", G.plan.active, "#ff8c00");
+		var m = G.plan.obj.getObjectByName("planmark");
+		if (!m) {
+			m = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({color: "#ff8c00", size: 10,
+				sizeAttenuation: false, depthTest: false}));
+			m.name = "planmark"; m.renderOrder = 1001; G.plan.obj.add(m);
+		}
+		m.geometry.dispose();
+		m.geometry = new THREE.BufferGeometry().setFromPoints(G.plan.active && G.plan.hover ? [G.plan.hover] : []);
+		render();
+	};
+	G.startPlanPick = function (what, msg) {
+		if (!G.attach()) return false;
+		if (G.dig.active) G.stopDigitise();
+		if (G.meas && G.meas.active) G.stopMeasure();
+		if (G.pmeas && G.pmeas.active) G.stopPathMeasure();
+		if (G.queryMode) G.setQueryMode(false);
+		if (G.edit && G.edit.active) G.stopEdit();
+		if (G.tri && G.tri.active && G.stopTriangles) G.stopTriangles();
+		if (G.tdel && G.tdel.active && G.stopTriDelete) G.stopTriDelete();
+		G.q2tMeasWait = false;
+		G.plan.active = true; G.plan.what = what || "target"; G.plan.hover = null;
+		app.renderer.domElement.style.cursor = "crosshair";
+		G.dig.events.push({type: "planMode", active: true, what: G.plan.what});
+		G.planRedraw();
+		status(msg || ("Plan holes: click a " + G.plan.what + " for each hole · right-click or Esc ends"));
+		return true;
+	};
+	G.stopPlanPick = function () {
+		if (!G.plan.active) return;
+		G.plan.active = false; G.plan.hover = null;
+		app.renderer.domElement.style.cursor = "";
+		G.dig.events.push({type: "planMode", active: false, what: G.plan.what});
+		G.planRedraw();
+		status("", 1);
+	};
+	G.planClick = function (cx, cy) {
+		var s = G.snapAt(cx, cy) || (function () { var p = G.pick(cx, cy); return p ? {p: p, kind: "surface"} : null; })();
+		if (!s) { status("Nothing here to plan on - click a wireframe, string, the DEM or turn on a section", 3000); return; }
+		var m = G.worldToMap(s.p);
+		G.dig.events.push({type: "planPick", what: G.plan.what, p: [m.x, m.y, m.z], kind: s.kind || ""});
+	};
+
+	G.stopPathMeasure = function () {
+		if (!G.pmeas.active) return;
+		G.pmeas.active = false; G.pmeas.pts = []; G.pmeas.hover = null;
+		app.renderer.domElement.style.cursor = "";
+		G.dig.events.push({type: "pathMeasureMode", active: false});
+		G.pmeasRedraw();
+		status("", 1);
+	};
+	G._pmeasReport = function () {
+		if (G.pmeas.pts.length < 2) return;
+		var mp = G.pmeas.pts.map(function (p) { var m = G.worldToMap(p); return [m.x, m.y, m.z]; });
+		var r = G.pmeas.last;
+		G.dig.events.push({type: "pathMeasure", pts: mp, result: {n: r.n, length: r.length, horizontal: r.horizontal, dz: r.dz}});
+	};
+	G.pmeasClick = function (cx, cy) {
+		var s = G.snapAt(cx, cy) || (function () { var p = G.pick(cx, cy); return p ? {p: p} : null; })();
+		if (!s) { status("Nothing to measure to here (click a surface, a snap point or turn on a section)", 3000); return; }
+		G.pmeas.pts.push(s.p.clone());
+		G.pmeasRedraw();
+		G._pmeasReport();
+	};
+	G.pmeasUndo = function () {
+		if (!G.pmeas.pts.length) { G.stopPathMeasure(); return; }
+		G.pmeas.pts.pop();
+		G.pmeasRedraw();
+		G._pmeasReport();
+	};
+
 	// ------------------------------------------------------------- vertex editing
 	// G.startEdit({items: [{id, pts: [[x,y,z], ...] (map), closed}]}) - drag a vertex (it snaps like
 	// digitising, else stays on the plane through it facing the camera / the section plane);
@@ -2625,26 +4067,54 @@
 		sv.name = "selv"; sv.renderOrder = 997; grp.add(sv);
 		var sp2 = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({color: "#ff2a2a", size: 13, sizeAttenuation: false, depthTest: false}));
 		sp2.name = "selp"; sp2.renderOrder = 1001; grp.add(sp2);
+		var tf = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({color: "#00e5ff", side: THREE.DoubleSide,
+			depthTest: false, transparent: true, opacity: 0.35}));
+		tf.name = "trisel"; tf.renderOrder = 996; grp.add(tf);              // selected triangles
+		var te = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({color: "#00e5ff", depthTest: false}));
+		te.name = "triselEdges"; te.renderOrder = 997; grp.add(te);
 		app.scene.add(grp);
 		G.edit.obj = grp;
 	}
 	G.editRedraw = function () {
 		editEnsure();
 		var e = G.edit, o = e.obj, all = [], seg = [];
-		for (var i = 0; i < (e.items || []).length; i++) for (var k = 0; k < e.items[i].w.length; k++) all.push(e.items[i].w[k]);
-		var v = o.getObjectByName("verts"); v.geometry.dispose(); v.geometry = new THREE.BufferGeometry().setFromPoints(all);
+		var tfa = [], tea = [];
+		for (var tk in (e.triSel || {})) {
+			var tw = e.triSel[tk].w;
+			tfa.push(tw[0], tw[1], tw[2]); tea.push(tw[0], tw[1], tw[1], tw[2], tw[2], tw[0]);
+		}
+		var tfo = o.getObjectByName("trisel"), teo = o.getObjectByName("triselEdges");
+		if (tfo) { tfo.geometry.dispose(); tfo.geometry = new THREE.BufferGeometry().setFromPoints(tfa); }
+		if (teo) { teo.geometry.dispose(); teo.geometry = new THREE.BufferGeometry().setFromPoints(tea); }
+		for (var i = 0; i < (e.items || []).length; i++) {          // red handles only where nothing shows the vertices
+			if (String(e.items[i].id).indexOf("s:") === 0) continue;   // (strings have their own square nodes, as in Select)
+			for (var k = 0; k < e.items[i].w.length; k++) if (!(e.items[i].skip && e.items[i].skip[k])) all.push(e.items[i].w[k]);
+		}
 		var h = o.getObjectByName("hot"); h.geometry.dispose(); h.geometry = new THREE.BufferGeometry().setFromPoints(e.hot ? [e.items[e.hot[0]].w[e.hot[1]]] : []);
+		if (e.sdrag) {                                     // strings being moved: drawn where they will land
+			for (var di = 0; di < e.items.length; di++) {
+				if (!e.sdrag.orig[e.items[di].id]) continue;
+				var dw = e.items[di].w;
+				for (var dq = 0; dq < dw.length; dq++) { all.push(dw[dq]); if (dq < dw.length - 1) seg.push(dw[dq], dw[dq + 1]); }
+				if (e.items[di].closed && dw.length > 2) seg.push(dw[dw.length - 1], dw[0]);
+			}
+		}
 		if (e.drag) {
 			var it = e.items[e.drag[0]], j = e.drag[1], n = it.w.length;
+			all.push(it.w[j]);                                // the vertex being dragged
 			if (j > 0) seg.push(it.w[j - 1], it.w[j]);
 			if (j < n - 1) seg.push(it.w[j], it.w[j + 1]);
 			if (it.closed && n > 2 && (j === 0 || j === n - 1)) seg.push(it.w[j === 0 ? n - 1 : 0], it.w[j]);
 		}
-		if (e.hotSeg && e.mode !== "move") {
+		if (e.hotSeg && !e.drag && !e.sdrag) {
 			var hs = e.items[e.hotSeg[0]].w;
-			if (e.mode === "copy" || e.mode === "select") { for (var q = 0; q < hs.length - 1; q++) seg.push(hs[q], hs[q + 1]); }
+			if (e.mode === "copy" || e.mode === "select" || e.mode === "move" || e.mode === "link" || e.mode === "cap") {
+				for (var q = 0; q < hs.length - 1; q++) seg.push(hs[q], hs[q + 1]);              // the whole string, as in Select
+				if (e.items[e.hotSeg[0]].closed && hs.length > 2) seg.push(hs[hs.length - 1], hs[0]);
+			}
 			else seg.push(hs[e.hotSeg[1]], hs[e.hotSeg[1] + 1]);
 		}
+		var v = o.getObjectByName("verts"); v.geometry.dispose(); v.geometry = new THREE.BufferGeometry().setFromPoints(all);
 		var d = o.getObjectByName("drag"); d.geometry.dispose(); d.geometry = new THREE.BufferGeometry().setFromPoints(seg);
 		h.geometry.dispose();
 		h.geometry = new THREE.BufferGeometry().setFromPoints(e.hot && e.mode !== "select" ? [e.items[e.hot[0]].w[e.hot[1]]]
@@ -2677,6 +4147,7 @@
 		var best = null, bd = 10 * 10, q = new THREE.Vector3();
 		for (var i = 0; i < e.items.length; i++) for (var k = 0; k < e.items[i].w.length; k++) {
 			var p = e.items[i].w[k];
+			if (e.items[i].skip && e.items[i].skip[k]) continue;
 			if (G.sectionPlanes.length && !G.insideSection(p)) continue;
 			q.copy(p).project(app.camera);
 			if (q.z > 1) continue;
@@ -2688,6 +4159,11 @@
 	function editDragPos(cx, cy) {
 		var e = G.edit, cur = e.items[e.drag[0]].w[e.drag[1]];
 		var s = G.snapAt(cx, cy);
+		if (G.dig.snapOn && (!s || s.kind === "section" || s.kind === "free" || s.kind === "surface")) {
+			var off0 = offsetOf(app.renderer.domElement);   // wireframe corners, whatever the snap setting
+			var wv = wireVertexAt(cx - off0.left, cy - off0.top, G.dig.snap.tol);
+			if (wv && !(e.dragOrig && wv.p.distanceTo(e.dragOrig) < 1e-6)) return wv.p;   // (not where it started)
+		}
 		if (s && s.kind !== "section") return s.p;
 		var g = G.sectionGeom(), plane;
 		if (g) plane = new THREE.Plane().setFromNormalAndCoplanarPoint(g.n, g.C);
@@ -2705,7 +4181,8 @@
 		var e = G.edit, off = offsetOf(app.renderer.domElement), sx = cx - off.left, sy = cy - off.top;
 		var best = null, bd = 10 * 10, qa = new THREE.Vector3(), qb = new THREE.Vector3();
 		for (var i = 0; i < e.items.length; i++) {
-			if (String(e.items[i].id).indexOf("s:") !== 0) continue;          // strings only
+			var sid0 = String(e.items[i].id);
+			if (sid0.indexOf("s:") !== 0 && sid0.indexOf("g:") !== 0) continue;   // strings / GeoPackage lines
 			var w = e.items[i].w;
 			for (var k = 0; k < w.length - 1; k++) {
 				if (G.sectionPlanes.length && !G.insideSection(w[k]) && !G.insideSection(w[k + 1])) continue;
@@ -2724,13 +4201,13 @@
 	G.setEditMode = function (m) {
 		G.edit.mode = m || "move";
 		G.edit.hot = null; G.edit.hotSeg = null;
-		var tips = {move: "Edit: drag a red vertex · Delete removes the vertex under the cursor",
+		var tips = {move: "Move: drag a node; drag a string by its line, or a selected string by a node (it snaps there) - the selected strings move together · Delete removes the vertex under the cursor",
 			insert: "Insert point: click on a string segment (snaps to strings, drillholes, surfaces)",
 			cut: "Cut: click a vertex or segment - an open string splits in two, a closed outline opens (that segment is removed)",
 			copy: "Copy: click a string to duplicate it",
-			link: "Link: click strings one after another - each is linked to the one before · Backspace undoes the last · Enter / Esc finishes · right-drag rotates",
-			cap: "Close end: click a closed outline to cap the wireframe there (tie lines across it guide the triangles; click again to redo) · Backspace undoes · Esc ends · right-drag rotates",
-			select: "Select: click a segment = string, click a vertex = point · Ctrl+click adds / removes · drag a box on empty space · F2 renames · Delete deletes the selected points (else strings)"};
+			link: "Link: click strings one after another - each is linked to the one before · Backspace undoes the last · Enter / Esc finishes · right-drag pans · Ctrl+drag rotates",
+			cap: "Close end: click a closed outline to cap the wireframe there (tie lines across it guide the triangles; click again to redo) · Backspace undoes · Esc ends · right-drag pans · Ctrl+drag rotates",
+			select: "Select: click a wireframe triangle, or a segment = string, click a vertex = point · Shift+click adds / removes · drag a box on empty space (Shift adds) · Ctrl+drag rotates · F2 renames · Delete deletes the selected points (else strings)"};
 		status((tips[G.edit.mode] || "") + " · S snapping · Esc ends");
 		if (G.edit.active) G.editRedraw();
 		return G.edit.mode;
@@ -2765,13 +4242,65 @@
 		}
 		return el;
 	}
+	function triSelChanged() {
+		var n = Object.keys(G.edit.triSel || {}).length;
+		G.dig.events.push({type: "trianglesSelected", n: n});
+		if (n) status(n + " triangle" + (n > 1 ? "s" : "") + " selected · Delete deletes " + (n > 1 ? "them" : "it") + " · Shift+click adds / removes", 4000);
+		G.editRedraw();
+	}
+	// What Select picks follows the row picked in the layer list: a wireframe -> its triangles only, strings ->
+	// strings only, a GeoPackage layer -> its features; anything else -> strings and triangles.
+	G.pickTarget = G.pickTarget || {pick: "all"};
+	G.setPickTarget = function (spec) {
+		G.pickTarget = spec || {pick: "all"};
+		if (G.edit && G.edit.active) {
+			var pk = G.pickTarget;
+			if (pk.pick !== "triangles" && pk.pick !== "all") G.edit.triSel = {};
+			else if (pk.mesh) for (var k in (G.edit.triSel || {})) if (String(G.edit.triSel[k].id) !== String(pk.mesh)) delete G.edit.triSel[k];
+			G.editRedraw();
+		}
+	};
+	G.clearTriSel = function () { G.edit.triSel = {}; if (G.edit.active) G.editRedraw(); };
+	function boxTriangles(x0, y0, x1, y1, off, only) {     // wireframe triangles whose centre is inside the box
+		var out = {}, c = new THREE.Vector3(), q = new THREE.Vector3();
+		for (var id in G.meshes) {
+			if (String(id).indexOf("bm:") === 0 || (only && String(id) !== String(only))) continue;
+			var o = G.meshes[id].obj;
+			if (!o.visible) continue;
+			var f = o.getObjectByName("faces");
+			if (!f) continue;
+			f.updateMatrixWorld(true);
+			var g = f.geometry, ix = g.getIndex(), a = g.getAttribute("position"), n = ix ? ix.count / 3 : a.count / 3;
+			if (n > 200000) continue;
+			for (var t = 0; t < n; t++) {
+				var w = [];
+				for (var j = 0; j < 3; j++) {
+					var vi = ix ? ix.getX(t * 3 + j) : t * 3 + j;
+					w.push(new THREE.Vector3(a.getX(vi), a.getY(vi), a.getZ(vi)).applyMatrix4(f.matrixWorld));
+				}
+				c.copy(w[0]).add(w[1]).add(w[2]).multiplyScalar(1 / 3);
+				if (G.sectionPlanes.length && !G.insideSection(c)) continue;
+				q.copy(c).project(app.camera);
+				if (q.z > 1) continue;
+				var px = off.left + (q.x + 1) / 2 * app.width, py = off.top + (1 - q.y) / 2 * app.height;
+				if (px >= x0 && px <= x1 && py >= y0 && py <= y1) out[id + ":" + t] = {id: id, face: t, w: w};
+			}
+		}
+		return out;
+	}
 	function boxSelect(b, add) {
 		var e = G.edit, x0 = Math.min(b.x0, b.x1), x1 = Math.max(b.x0, b.x1), y0 = Math.min(b.y0, b.y1), y1 = Math.max(b.y0, b.y1);
 		var off = offsetOf(app.renderer.domElement), q = new THREE.Vector3();
-		if (!add) { e.sel = {}; e.selPts = {}; }
+		if (!add) { e.sel = {}; e.selPts = {}; e.triSel = {}; }
+		var pk = G.pickTarget || {pick: "all"};
+		var bt = (pk.pick === "strings" || pk.pick === "features") ? {} : boxTriangles(x0, y0, x1, y1, off, pk.mesh);
+		e.triSel = e.triSel || {};
+		for (var bk in bt) e.triSel[bk] = bt[bk];
+		if (Object.keys(bt).length) triSelChanged();
+		if (pk.pick === "triangles") { G.editRedraw(); return; }       // a wireframe is picked: its triangles only
 		for (var i = 0; i < e.items.length; i++) {
 			var it = e.items[i];
-			if (String(it.id).indexOf("s:") !== 0) continue;
+			if (!/^[sgp]:/.test(String(it.id))) continue;
 			for (var k = 0; k < it.w.length; k++) {
 				if (G.sectionPlanes.length && !G.insideSection(it.w[k])) continue;
 				q.copy(it.w[k]).project(app.camera);
@@ -2783,23 +4312,30 @@
 		selChanged();
 	}
 
+	function editItem(it) {                                // a vertex-edit item; 'skip': vertices without handles
+		var o = {id: it.id, closed: !!it.closed, w: it.pts.map(function (p) { return G.mapToWorld(p[0], p[1], p[2]); })};
+		if (it.skip && it.skip.length) { o.skip = {}; it.skip.forEach(function (k) { o.skip[k] = true; }); }
+		return o;
+	}
 	G.setEditItems = function (spec) {
 		G.edit.items = (spec.items || []).map(function (it) {
-			return {id: it.id, closed: !!it.closed, w: it.pts.map(function (p) { return G.mapToWorld(p[0], p[1], p[2]); })};
+			return editItem(it);
 		});
 		G.edit.hot = null; G.edit.hotSeg = null; G.edit.drag = null;
 		if (G.edit.active) G.editRedraw();
 	};
 
 	G.startEdit = function (spec) {
+		if (G.plan && G.plan.active && G.stopPlanPick) G.stopPlanPick();
 		if (!G.attach()) return false;
 		if (G.tdel && G.tdel.active) G.stopTriDelete();
 		if (G.dig.active) G.stopDigitise();
 		if (G.meas.active) G.stopMeasure();
+		if (G.pmeas && G.pmeas.active) G.stopPathMeasure();
 		if (G.queryMode) G.setQueryMode(false);
 		var e = G.edit;
 		e.items = (spec.items || []).map(function (it) {
-			return {id: it.id, closed: !!it.closed, w: it.pts.map(function (p) { return G.mapToWorld(p[0], p[1], p[2]); })};
+			return editItem(it);
 		});
 		e.active = true; e.hot = null; e.drag = null; e.hotSeg = null;
 		e.mode = spec.mode || e.mode || "move";
@@ -2831,11 +4367,13 @@
 		if (ev["_q2t_editDown"]) return;
 		ev["_q2t_editDown"] = true;
 		var e = G.edit;
-		if (!e.active || ev.button !== 0) return;
+		if (!e.active || ev.button !== 0 || ev.ctrlKey || ev.metaKey) return;   // Ctrl: rotate
 		if (e.mode === "select") {
-			var hv0 = editNearest(ev.clientX, ev.clientY), hs0 = editNearestSeg(ev.clientX, ev.clientY);
-			if (hv0 && String(e.items[hv0[0]].id).indexOf("s:") !== 0) hv0 = null;
-			var hit = hv0 || hs0, ctrl = ev.ctrlKey || ev.metaKey;
+			var pk = G.pickTarget || {pick: "all"}, triOnly = pk.pick === "triangles", noTri = pk.pick === "strings" || pk.pick === "features";
+			var hv0 = triOnly ? null : editNearest(ev.clientX, ev.clientY), hs0 = triOnly ? null : editNearestSeg(ev.clientX, ev.clientY);
+			if (hv0 && String(e.items[hv0[0]].id).indexOf("m:") === 0) hv0 = null;       // a wireframe corner: its triangle
+			if (hv0 && String(e.items[hv0[0]].id).indexOf("s:") !== 0) { if (!hs0) hs0 = [hv0[0]]; hv0 = null; }   // a feature: whole
+			var hit = hv0 || hs0, ctrl = ev.shiftKey;           // Shift+click adds / removes
 			e.sel = e.sel || {}; e.selPts = e.selPts || {};
 			if (hv0) {                                     // a vertex: select that point (and show its string)
 				var pid = e.items[hv0[0]].id, pk = hv0[1];
@@ -2852,8 +4390,17 @@
 				else { e.sel = {}; e.selPts = {}; e.sel[sid] = true; }
 				selChanged();
 			} else {
-				e.box = {x0: ev.clientX, y0: ev.clientY, x1: ev.clientX, y1: ev.clientY, add: ev.ctrlKey || ev.metaKey};
-				if (app.controls) app.controls.enabled = false;
+				var th = noTri ? null : tdelHit(ev.clientX, ev.clientY, pk.mesh);       // a wireframe triangle
+				if (th) {
+					var tkey = th.id + ":" + th.face;
+					e.triSel = e.triSel || {};
+					if (ctrl) { if (e.triSel[tkey]) delete e.triSel[tkey]; else e.triSel[tkey] = th; }
+					else { e.triSel = {}; e.triSel[tkey] = th; if (Object.keys(e.sel).length) { e.sel = {}; e.selPts = {}; selChanged(); } }
+					triSelChanged();
+				} else {
+					e.box = {x0: ev.clientX, y0: ev.clientY, x1: ev.clientX, y1: ev.clientY, add: ev.shiftKey};
+					if (app.controls) app.controls.enabled = false;
+				}
 			}
 			ev.stopPropagation(); ev.preventDefault();
 			return;
@@ -2861,7 +4408,7 @@
 		if (e.mode === "link" || e.mode === "cap") {      // link strings one by one / close an end: report the clicked string
 			var lv = editNearest(ev.clientX, ev.clientY), ls = lv ? null : editNearestSeg(ev.clientX, ev.clientY);
 			var lh = lv || ls;
-			if (lh && String(e.items[lh[0]].id).indexOf("s:") === 0)
+			if (lh && /^[sg]:/.test(String(e.items[lh[0]].id)))
 				G.dig.events.push({type: e.mode === "cap" ? "capPick" : "linkPick", id: e.items[lh[0]].id});
 			else status("Click on a string (its line or a vertex)", 2500);
 			ev.stopPropagation(); ev.preventDefault();
@@ -2869,7 +4416,7 @@
 		}
 		if (e.mode && e.mode !== "move") {
 			var hv = editNearest(ev.clientX, ev.clientY), hs = editNearestSeg(ev.clientX, ev.clientY), it, m;
-			if (hv && String(e.items[hv[0]].id).indexOf("s:") !== 0) hv = null;
+			if (hv && !/^[sg]:/.test(String(e.items[hv[0]].id))) hv = null;
 			if (e.mode === "insert" && hs) {
 				it = e.items[hs[0]];
 				var sp = G.dig.snapOn ? G.snapAt(ev.clientX, ev.clientY) : null;
@@ -2881,7 +4428,9 @@
 				if (hv) G.dig.events.push({type: "stringCut", id: e.items[hv[0]].id, i: hv[1]});
 				else { m = G.worldToMap(hs[2]); G.dig.events.push({type: "stringCut", id: e.items[hs[0]].id, seg: hs[1], p: [m.x, m.y, m.z]}); }
 			} else if (e.mode === "copy" && (hv || hs)) {
-				G.dig.events.push({type: "stringCopy", id: e.items[(hv || hs)[0]].id});
+				var cid = e.items[(hv || hs)[0]].id, cids = [cid];
+				if (e.sel && e.sel[cid]) cids = Object.keys(e.sel).filter(function (k) { return e.sel[k]; });   // the selection
+				G.dig.events.push({type: "stringCopy", id: cid, ids: cids});
 			} else return;
 			e.hot = null; e.hotSeg = null;
 			G.editRedraw();
@@ -2889,22 +4438,79 @@
 			return;
 		}
 		var n = editNearest(ev.clientX, ev.clientY);
-		if (!n) return;
-		e.drag = n; e.moved = false;
+		var nsel = n && e.sel && e.sel[e.items[n[0]].id];      // a node of a selected string: the selection moves whole,
+		if (!n || nsel) {                                  // that node snapping; on a string's line: the whole string
+			var hsg = nsel ? [n[0], n[1], e.items[n[0]].w[n[1]]] : editNearestSeg(ev.clientX, ev.clientY);
+			if (!hsg) return;
+			var gid = e.items[hsg[0]].id, ids = (e.sel && e.sel[gid]) ? Object.keys(e.sel).filter(function (k) { return e.sel[k]; }) : [gid];
+			var orig = {};
+			e.items.forEach(function (it) { if (ids.indexOf(it.id) >= 0) orig[it.id] = it.w.map(function (q) { return q.clone(); }); });
+			e.sdrag = {ids: ids, start: hsg[2].clone(), orig: orig, d: new THREE.Vector3(), x0: ev.clientX, y0: ev.clientY,
+				node: !!nsel};
+			e.moved = false;
+			if (app.controls) app.controls.enabled = false;
+			ev.stopPropagation(); ev.preventDefault();
+			status("Moving " + (ids.length > 1 ? ids.length + " strings" : "the string") + (nsel ? " by this node" : "") + " - release to drop it (snaps to nodes and wireframe corners)", 3000);
+			return;
+		}
+		e.drag = n; e.moved = false; e.drag0 = [ev.clientX, ev.clientY]; e.dragOrig = e.items[n[0]].w[n[1]].clone();
 		if (app.controls) app.controls.enabled = false;
 		ev.stopPropagation(); ev.preventDefault();
 		G.editRedraw();
 	};
+	function dragApply() {
+		var e = G.edit;
+		if (!e.drag || !e.dragAt) return;
+		var p = editDragPos(e.dragAt[0], e.dragAt[1]), dit = e.items[e.drag[0]], dn = dit.w.length;
+		dit.w[e.drag[1]] = p.clone();
+		if (dit.closed && dn > 3 && (e.drag[1] === 0 || e.drag[1] === dn - 1))       // both ends of an outline
+			dit.w[e.drag[1] === 0 ? dn - 1 : 0] = p.clone();
+		G.editRedraw();
+	}
+	var DRAG_PX = 5;                                       // a mouse movement shorter than this is a click, not a move
+	function sdragApply() {
+		var e = G.edit, sd = e.sdrag;
+		if (!sd || !sd.at) return;
+		var to = stringDragPos(sd.at[0], sd.at[1], sd.start);
+		sd.d.copy(to).sub(sd.start);
+		e.items.forEach(function (it) { var o = sd.orig[it.id]; if (o) it.w = o.map(function (q) { return q.clone().add(sd.d); }); });
+		G.editRedraw();
+	}
+	function stringDragPos(cx, cy, from) {               // where the grabbed point of a string goes
+		var s = G.snapAt(cx, cy);
+		if (G.dig.snapOn && (!s || s.kind === "section" || s.kind === "free" || s.kind === "surface")) {
+			var off0 = offsetOf(app.renderer.domElement);   // wireframe corners too, whatever the snap setting
+			var wv = wireVertexAt(cx - off0.left, cy - off0.top, G.dig.snap.tol);
+			if (wv) return wv.p;
+		}
+		if (s && s.kind !== "section" && s.kind !== "free") return s.p;
+		var g = G.sectionGeom(), plane;
+		if (g) plane = new THREE.Plane().setFromNormalAndCoplanarPoint(g.n, from);
+		else {
+			var dir = new THREE.Vector3(); app.camera.getWorldDirection(dir);
+			plane = new THREE.Plane().setFromNormalAndCoplanarPoint(dir, from);
+		}
+		var off = offsetOf(app.renderer.domElement);
+		var v = new THREE.Vector2(((cx - off.left) / app.width) * 2 - 1, -((cy - off.top) / app.height) * 2 + 1);
+		var ray = new THREE.Raycaster(); ray.setFromCamera(v, app.camera);
+		return ray.ray.intersectPlane(plane, new THREE.Vector3()) || from;
+	}
 	G._editMove = function (ev) {
 		var e = G.edit;
 		if (!e.active) return;
-		if (e.drag) {
-			var p = editDragPos(ev.clientX, ev.clientY), dit = e.items[e.drag[0]], dn = dit.w.length;
-			dit.w[e.drag[1]] = p.clone();
-			if (dit.closed && dn > 3 && (e.drag[1] === 0 || e.drag[1] === dn - 1))       // both ends of an outline
-				dit.w[e.drag[1] === 0 ? dn - 1 : 0] = p.clone();
+		if (e.sdrag) {                                     // one update per frame (snapping is a ray cast)
+			if (!e.moved && Math.hypot(ev.clientX - e.sdrag.x0, ev.clientY - e.sdrag.y0) < DRAG_PX) return;   // a click, not a drag
+			e.sdrag.at = [ev.clientX, ev.clientY];
 			e.moved = true;
-			G.editRedraw();
+			if (!e.sdrag.raf) e.sdrag.raf = requestAnimationFrame(function () { if (G.edit.sdrag) { G.edit.sdrag.raf = 0; sdragApply(); } });
+			ev.stopPropagation();
+			return;
+		}
+		if (e.drag) {                                      // one update per frame
+			if (!e.moved && e.drag0 && Math.hypot(ev.clientX - e.drag0[0], ev.clientY - e.drag0[1]) < DRAG_PX) return;
+			e.dragAt = [ev.clientX, ev.clientY];
+			e.moved = true;
+			if (!e.dragRaf) e.dragRaf = requestAnimationFrame(function () { G.edit.dragRaf = 0; dragApply(); });
 			ev.stopPropagation();
 			return;
 		}
@@ -2927,14 +4533,17 @@
 		}
 		if (e.mode && e.mode !== "move") {
 			var hv2 = e.mode === "insert" ? null : editNearest(ev.clientX, ev.clientY);
-			if (hv2 && String(e.items[hv2[0]].id).indexOf("s:") !== 0) hv2 = null;
+			if (hv2 && !/^[sg]:/.test(String(e.items[hv2[0]].id))) hv2 = null;
 			var hs2 = hv2 ? null : editNearestSeg(ev.clientX, ev.clientY);
 			e.hot = hv2; e.hotSeg = hs2;
 			G.editRedraw();
 			return;
 		}
 		var n = editNearest(ev.clientX, ev.clientY);
-		if (String(n) !== String(e.hot)) { e.hot = n; G.editRedraw(); }
+		var sg = n ? null : editNearestSeg(ev.clientX, ev.clientY);       // on a line: the whole string lights up
+		if (String(n) !== String(e.hot) || String(sg && sg[0]) !== String(e.hotSeg && e.hotSeg[0])) {
+			e.hot = n; e.hotSeg = sg; G.editRedraw();
+		}
 	};
 	G._editUp = function (ev) {
 		if (ev["_q2t_editUp"]) return;
@@ -2950,7 +4559,24 @@
 			ev.stopPropagation();
 			return;
 		}
+		if (e.active && e.sdrag) {
+			var sd = e.sdrag;
+			if (sd.raf) { cancelAnimationFrame(sd.raf); sd.raf = 0; }
+			if (sd.at) sdragApply();                       // where the mouse was let go
+			e.sdrag = null;
+			if (app.controls) app.controls.enabled = true;
+			if (e.moved && sd.d.lengthSq() > 0) {
+				var m0 = G.worldToMap(sd.start), m1 = G.worldToMap(sd.start.clone().add(sd.d));
+				G.dig.events.push({type: "stringMoved", ids: sd.ids, d: [m1.x - m0.x, m1.y - m0.y, m1.z - m0.z]});
+			}
+			G.editRedraw();
+			ev.stopPropagation();
+			return;
+		}
 		if (!e.active || !e.drag) return;
+		if (e.dragRaf) { cancelAnimationFrame(e.dragRaf); e.dragRaf = 0; }
+		if (e.moved && e.dragAt) dragApply();               // where the mouse was let go
+		e.dragAt = null;
 		if (app.controls) app.controls.enabled = true;
 		if (e.moved) {
 			var it = e.items[e.drag[0]], m = G.worldToMap(it.w[e.drag[1]]);
@@ -2976,6 +4602,17 @@
 		}
 		else if (e.mode === "link" && ev.keyCode === 13) { G.stopEdit(); ev.stopPropagation(); ev.preventDefault(); }
 		else if (ev.keyCode === 83 && !ev.ctrlKey && !ev.altKey) { G.toggleSnap(); ev.stopPropagation(); ev.preventDefault(); }
+		else if (ev.keyCode === 46 && e.mode === "select" && Object.keys(e.triSel || {}).length) {   // selected triangles
+			var tl = [];
+			for (var tk2 in e.triSel) {
+				var tr = e.triSel[tk2];
+				tl.push({id: tr.id, face: tr.face, pts: tr.w.map(function (p) { var m = G.worldToMap(p); return [m.x, m.y, m.z]; })});
+			}
+			G.dig.events.push({type: "trianglesDelete", tris: tl});
+			e.triSel = {};
+			G.editRedraw();
+			ev.stopPropagation(); ev.preventDefault();
+		}
 		else if (ev.keyCode === 46 && e.mode === "select") {
 			var pts = selPointList(), ids = [];
 			if (pts.length) { G.dig.events.push({type: "pointsDelete", points: pts}); e.selPts = {}; }
@@ -2987,7 +4624,12 @@
 		}
 		else if (ev.keyCode === 46 && e.hot && (!e.mode || e.mode === "move")) {
 			var it = e.items[e.hot[0]];
-			if (it.w.length > 2) {
+			if (String(it.id).indexOf("p:") === 0) {          // a point of a QGIS point layer: the feature goes
+				G.dig.events.push({type: "vertexDeleted", id: it.id, i: 0});
+				e.items.splice(e.hot[0], 1);
+				e.hot = null;
+				G.editRedraw();
+			} else if (it.w.length > 2) {
 				G.dig.events.push({type: "vertexDeleted", id: it.id, i: e.hot[1]});
 				it.w.splice(e.hot[1], 1);
 				e.hot = null;
@@ -3027,11 +4669,13 @@
 		render();
 	};
 	G.startTriangles = function () {
+		if (G.plan && G.plan.active && G.stopPlanPick) G.stopPlanPick();
 		if (!G.attach()) return false;
 		if (G.tdel && G.tdel.active) G.stopTriDelete();
 		if (G.dig.active) G.stopDigitise();
 		if (G.edit && G.edit.active) G.stopEdit();
 		if (G.meas && G.meas.active) G.stopMeasure();
+		if (G.pmeas && G.pmeas.active) G.stopPathMeasure();
 		if (G.queryMode) G.setQueryMode(false);
 		var t = G.tri;
 		t.active = true; t.pts = []; t.hover = null;
@@ -3064,7 +4708,7 @@
 		if (ev["_q2t_triDown"]) return;
 		ev["_q2t_triDown"] = true;
 		var t = G.tri;
-		if (!t.active || ev.button !== 0) return;
+		if (!t.active || ev.button !== 0 || ev.ctrlKey || ev.metaKey) return;   // Ctrl: rotate
 		var s = G.snapAt(ev.clientX, ev.clientY);
 		if (!s) { status("No point here - snap to a vertex or surface, or turn on a section", 2500); return; }
 		for (var i = 0; i < t.pts.length; i++) if (t.pts[i].distanceToSquared(s.p) < 1e-8) return;   // same corner twice
@@ -3096,10 +4740,11 @@
 	// G.startTriDelete(): click a triangle of a wireframe to delete it (event {type: 'triangleDelete', id, face});
 	// the triangle under the cursor is drawn red. Esc ends.
 	G.tdel = G.tdel || {active: false};
-	function tdelHit(cx, cy) {
-		var targets = [];
+	function tdelHit(cx, cy, only) {
+		var targets = [], allow = G.tdel.allowed;
 		for (var id in G.meshes) {
-			if (String(id).indexOf("bm:") === 0) continue;
+			if (String(id).indexOf("bm:") === 0 || (only && String(id) !== String(only))) continue;
+			if (allow && allow.indexOf(String(id)) < 0) continue;              // only wireframes that can be edited
 			var o = G.meshes[id].obj;
 			if (o.visible) { var f = o.getObjectByName("faces"); if (f) targets.push(f); }
 		}
@@ -3131,7 +4776,25 @@
 		app.scene.add(m);
 		G.tdel.obj = m;
 	}
+	// Delete object: the whole wireframe under the cursor shows red (its own triangles, drawn again on top)
+	function tdelObjDraw(id) {
+		var t = G.tdel;
+		if (t.objHi && t.objHiId === id) return;
+		if (t.objHi && t.objHi.parent) t.objHi.parent.remove(t.objHi);
+		t.objHi = null; t.objHiId = null;
+		var mo = id !== null && id !== undefined && G.meshes[id] ? G.meshes[id].obj.getObjectByName("faces") : null;
+		if (mo) {
+			mo.updateMatrixWorld(true);
+			var h = new THREE.Mesh(mo.geometry, new THREE.MeshBasicMaterial({color: "#ff2a2a", side: THREE.DoubleSide,
+				depthTest: false, transparent: true, opacity: 0.45}));
+			h.matrixAutoUpdate = false; h.matrix.copy(mo.matrixWorld); h.renderOrder = 1000; h.name = "q2t4 object delete";
+			app.scene.add(h);
+			t.objHi = h; t.objHiId = id;
+		}
+		render();
+	}
 	function tdelDraw(hit) {
+		if (G.tdel.mode === "object") { tdelObjDraw(hit && G.tdel.active ? hit.id : null); return; }
 		tdelEnsure();
 		var m = G.tdel.obj;
 		m.geometry.dispose();
@@ -3141,8 +4804,14 @@
 		m.visible = !!hit && G.tdel.active;
 		render();
 	}
-	G.startTriDelete = function () {
+	// mode "tri" (default): click a triangle to delete it; "object": click a wireframe to delete all of it.
+	// allowed: ids of the wireframes that may be edited (others are not picked or highlighted).
+	G.startTriDelete = function (mode, allowed) {
+		if (G.plan && G.plan.active && G.stopPlanPick) G.stopPlanPick();
 		if (!G.attach()) return false;
+		if (G.tdel.active) G.stopTriDelete();
+		G.tdel.mode = mode === "object" ? "object" : "tri";
+		G.tdel.allowed = allowed ? allowed.map(String) : null;
 		if (G.dig.active) G.stopDigitise();
 		if (G.edit && G.edit.active) G.stopEdit();
 		if (G.tri && G.tri.active) G.stopTriangles();
@@ -3159,8 +4828,9 @@
 		}
 		app.renderer.domElement.style.cursor = "crosshair";
 		G.syncToolControls();
-		G.dig.events.push({type: "triDelMode", active: true});
-		status("Delete triangles: click a triangle of a wireframe (it shows red under the cursor) · Esc ends");
+		G.dig.events.push({type: "triDelMode", active: true, mode: t.mode});
+		status(t.mode === "object" ? "Delete object: click a wireframe to delete it (the whole wireframe shows red under the cursor) · Esc ends"
+			: "Delete triangle: click a triangle of a wireframe (it shows red under the cursor) · Esc ends");
 		return true;
 	};
 	G.stopTriDelete = function () {
@@ -3169,17 +4839,24 @@
 		t.active = false;
 		app.renderer.domElement.style.cursor = "";
 		tdelDraw(null);
+		tdelObjDraw(null);
 		G.syncToolControls();
-		G.dig.events.push({type: "triDelMode", active: false});
+		G.dig.events.push({type: "triDelMode", active: false, mode: t.mode});
 		status("", 1);
 	};
 	G._tdelDown = function (ev) {
 		if (ev["_q2t_tdelDown"]) return;
 		ev["_q2t_tdelDown"] = true;
 		var t = G.tdel;
-		if (!t.active || ev.button !== 0) return;
+		if (!t.active || ev.button !== 0 || ev.ctrlKey || ev.metaKey) return;   // Ctrl: rotate
 		var h = tdelHit(ev.clientX, ev.clientY);
 		if (!h) return;                               // empty space: let the view orbit
+		if (t.mode === "object") {
+			G.dig.events.push({type: "objectDelete", id: h.id});
+			tdelObjDraw(null);
+			ev.stopPropagation(); ev.preventDefault();
+			return;
+		}
 		var mp = h.w.map(function (p) { var m = G.worldToMap(p); return [m.x, m.y, m.z]; });
 		G.dig.events.push({type: "triangleDelete", id: h.id, face: h.face, pts: mp});
 		tdelDraw(null);
@@ -3192,6 +4869,21 @@
 		if (t._t && now - t._t < 40) return;
 		t._t = now;
 		tdelDraw(tdelHit(ev.clientX, ev.clientY));
+	};
+	// Delete selected: the triangles the Select tool has selected (same as pressing Delete). Returns how many.
+	G.deleteSelectedTriangles = function () {
+		var e = G.edit;
+		if (!e || !e.triSel) return 0;
+		var tl = [];
+		for (var tk in e.triSel) {
+			var tr = e.triSel[tk];
+			tl.push({id: tr.id, face: tr.face, pts: tr.w.map(function (p) { var m = G.worldToMap(p); return [m.x, m.y, m.z]; })});
+		}
+		if (!tl.length) return 0;
+		G.dig.events.push({type: "trianglesDelete", tris: tl});
+		e.triSel = {};
+		if (e.active) G.editRedraw();
+		return tl.length;
 	};
 	G._tdelKey = function (ev) {
 		if (ev["_q2t_tdelKey"]) return;

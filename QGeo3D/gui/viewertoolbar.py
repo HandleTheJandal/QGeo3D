@@ -12,11 +12,16 @@ QGeo 3D panel so both stay in step.
 import contextlib
 import os
 
-from qgis.PyQt.QtCore import QSize, Qt
-from qgis.PyQt.QtGui import QIcon
+from qgis.PyQt.QtCore import QSize, Qt, QTimer
+from qgis.PyQt.QtGui import QIcon, QKeySequence
 from qgis.PyQt.QtWidgets import (QDoubleSpinBox, QLabel, QMenu, QToolBar, QToolButton)
 
-from ..core.compat import QAction
+from ..core.compat import QAction, QActionGroup
+
+try:
+    from qgis.PyQt.QtGui import QShortcut                  # Qt6
+except ImportError:
+    from qgis.PyQt.QtWidgets import QShortcut              # Qt5
 
 ICON_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "icons")
 
@@ -41,6 +46,12 @@ class ViewerToolbar:
         self._buildStatus()
         self._hookDrops()
         self.hook.setWebToolbarVisible(False)
+        self._buildMsgBar()
+        from .legendwin import was_open
+        if was_open():                            # open last time: open again with the 3D window
+            QTimer.singleShot(1500, lambda: self.aLegend.setChecked(True))
+        with contextlib.suppress(Exception):      # Edit vertices / Link greyed out like the panel's tools
+            self.dock._toolsSoon()
 
     # ------------------------------------------------------------- toolbar
     def _act(self, name, text, slot=None, checkable=False, tip=None):
@@ -76,12 +87,32 @@ class ViewerToolbar:
         self._act("/mActionPanToSelected.svg", "Centre on QGIS map", lambda: h.centreOnMap(),
                   tip="Centre the 3D view on the area of the QGIS map (the view direction is kept)")
         self._act("orbit", "Orbit point", h.startOrbitPick, tip="Click a surface to orbit around it")
+        # perspective / orthographic: Qgis2threejs' own camera switch, shown as one toggle (on = perspective)
+        ui = getattr(self.w, "ui", None)
+        qo, qp = getattr(ui, "actionOrthographic", None), getattr(ui, "actionPerspective", None)
+        if qo is not None and qp is not None:
+            self.aPersp = self._act("persp", "Perspective view", lambda on: (qp if on else qo).trigger(),
+                                    checkable=True,
+                                    tip="Perspective view: distant things look smaller. Switch off for orthographic "
+                                        "(no perspective, so parallel lines stay parallel and sizes can be compared). "
+                                        "The switch keeps the size of what is in the middle of the view; if that is "
+                                        "not at the orbit point, the orbit point moves to it.")
+            self.aPersp.setChecked(qp.isChecked())
+            self._connect(qp.toggled, lambda on: self._mirror(self.aPersp, on))
         tb.addSeparator()
 
         # Section
         self._label("SECTION")
         self.aDraw = self._act("section", "Draw section on map", self._draw, checkable=True,
                                tip="Click A then B on the map (the 3D window minimises while you draw)")
+        self.aDraw3D = self._act("section3d", "Draw section in 3D", d.drawSection3D, checkable=True,
+                                 tip="Cut the section here. Plan view: click A then B (vertical section). Side view: "
+                                     "click the RL (horizontal section). Oblique: you're asked which. Esc cancels.")
+        self.aLook = self._act("look", "Look along section", lambda: d.lookSection())
+        self.aClip = self._act("clip", "Clip to section", d.cbClip.setChecked, checkable=True,
+                               tip="Show only what lies inside the section slab")
+        self.aClip.setChecked(d.cbClip.isChecked())
+        self._connect(d.cbClip.toggled, lambda on: self._mirror(self.aClip, on))
         self.spWidth = QDoubleSpinBox()
         self.spWidth.setRange(0.1, 100000)
         self.spWidth.setDecimals(1)
@@ -95,6 +126,11 @@ class ViewerToolbar:
         self.spStep.setRange(0.0, 100000)
         self.spStep.setDecimals(1)
         self.spStep.setSuffix(" m")
+        from qgis.core import QgsProject
+        from ..core.units import set_suffixes
+        self._unitSuffixes = lambda *_a: set_suffixes([(self.spWidth, " {u}"), (self.spStep, " {u}")])
+        self._unitSuffixes()
+        self._connect(QgsProject.instance().crsChanged, self._unitSuffixes)
         self.spStep.setSpecialValueText("step: auto")
         self.spStep.setPrefix("step ")
         self.spStep.setToolTip("Section step for ◀ / ▶. Auto (lowest value, type 0) = half the section width; "
@@ -103,37 +139,83 @@ class ViewerToolbar:
         self.spStep.valueChanged.connect(d.spStep.setValue)
         self._connect(d.spStep.valueChanged, self._stepFromDock)
         tb.addWidget(self.spStep)
-        self._act("back", "Step towards viewer", lambda: d.step(-1))
+        self.aBack = self._act("back", "Step towards viewer", lambda: d.step(-1))
         self.lblOff = QLabel(" +0.0 m ")
         self.lblOff.setToolTip("Offset from the drawn section line")
         self.lblOff.setStyleSheet("font-family:Consolas,monospace; padding:0 2px;")
         tb.addWidget(self.lblOff)
-        self._act("fwd", "Step away from viewer", lambda: d.step(+1))
-        self._act("look", "Look along section", h.viewSection)
-        self.aClip = self._act("clip", "Clip to section", d.cbClip.setChecked, checkable=True,
-                               tip="Show only what lies inside the section slab")
-        self.aClip.setChecked(d.cbClip.isChecked())
-        self._connect(d.cbClip.toggled, lambda on: self._mirror(self.aClip, on))
+        self.aFwd = self._act("fwd", "Step away from viewer", lambda: d.step(+1))
         tb.addSeparator()
 
         # Tools
         self._label("TOOLS")
         self.aQuery = self._act("query", "Query", self._query, checkable=True,
-                                tip="Click an object to see its attributes (Esc clears)")
+                                tip="Click an object to see its attributes (Esc clears) - the arrow: anything "
+                                    "clicked, or only the layer picked in the layer list")
+        qm = QMenu(self.tb)
+        qm.setToolTipsVisible(True)
+        grp = QActionGroup(qm)
+        self.aQScope = {}
+        for label, data in d.QUERY_SCOPES:
+            a = qm.addAction(label, lambda data=data: d.setQueryScope(data))
+            a.setCheckable(True)
+            grp.addAction(a)
+            self.aQScope[data] = a
+        self.aQScope["selected"].setToolTip("Only the layer or QGeo 3D object picked in the 3D layer list is "
+                                            "queried - things in front of it are looked through")
+        self.syncQueryScope(d.queryScope())
+        qb = self.tb.widgetForAction(self.aQuery)
+        if isinstance(qb, QToolButton):
+            qb.setMenu(qm)
+            qb.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.aString = self._act("string", "Digitise string", d.bDig.setChecked, checkable=True,
                                  tip="Digitise (D) a string into the active string layer: click points in the 3D view · Backspace "
                                      "undoes a point · Enter / right-click / double-click finishes the string · Esc "
                                      "cancels it (twice: stop digitising)")
         self._connect(d.bDig.toggled, lambda on: self._mirror(self.aString, on))
-        self._act("link", "Link selected", d.linkSelected,
+        self.aLink = self._act("link", "Link selected", d.linkSelected,
                   tip="Link the strings selected in the list into the wireframe chosen in Into. Closed outlines are linked section by section; 2-point strings are tie lines. Ends stay open; use Close end.")
         self.aMeasure = self._act("measure", "Measure", d.setMeasure, checkable=True,
                                   tip="Click A and B: length, bearing, plunge; a third point C gives the dip and dip "
                                       "direction of the plane A B C. Snaps like digitising. Esc ends")
-        self.aQ2tMeasure = self._act("/mActionMeasure.svg", "Measure (Qgis2threejs)", d.startQ2tMeasure,
-                                     tip="Qgis2threejs's distance measure: click the first point, then more points - "
-                                         "it shows the total length (horizontal and slope). Right-click removes the "
-                                         "last point, Esc ends")
+        self.aPathMeasure = self._act("/mActionMeasure.svg", "Measure path", d.setPathMeasure, checkable=True,
+                                      tip="Click points along a path (they snap like digitising): each segment's "
+                                          "length in the view, total length, horizontal length and ΔRL. Right-click "
+                                          "or Backspace removes the last point, Esc ends")
+        mu = QToolButton()                     # the measure tools' unit
+        mu.setText("units")
+        mu.setToolTip("Measure units: Auto follows the project (m and km, or ft and mi in a feet project)")
+        mu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        um = QMenu(mu)
+        grp = QActionGroup(um)
+        cur = getattr(d.hook, "measureUnit", "auto")
+        for key, text in (("auto", "Auto (project unit)"), ("m", "m"), ("km", "km"), ("ft", "ft (feet)"),
+                          ("yd", "yd (yards)"), ("mi", "mi (miles)")):
+            a = um.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(key == cur)
+            grp.addAction(a)
+            a.triggered.connect(lambda _c=False, k=key, b=mu: (d.hook.setMeasureUnit(k),
+                                                                b.setText("units" if k == "auto" else k)))
+        mu.setMenu(um)
+        mu.setText("units" if cur == "auto" else cur)
+        self.tb.addWidget(mu)
+        self.aSnap = self._act("snap", "Snap (S)", lambda on: d.cbSnapOn.setChecked(on), checkable=True,
+                               tip="Snapping on / off (S): points snap to drillholes, strings, wireframe vertices "
+                                   "and point clouds while digitising, measuring, editing or adding triangles")
+        self.aSnap.setChecked(d.cbSnapOn.isChecked())
+        self._connect(d.cbSnapOn.toggled, lambda on: self._mirror(self.aSnap, on))
+        self.aTrace = self._act("trace", "Trace (T)", lambda on: d.cbTrace.setChecked(on), checkable=True,
+                                tip="Trace on / off (T): two clicks on one string add the vertices between them; "
+                                    "two clicks on a surface follow the surface")
+        self.aTrace.setChecked(d.cbTrace.isChecked())
+        self._connect(d.cbTrace.toggled, lambda on: self._mirror(self.aTrace, on))
+        self._keys = []
+        for key, cb in (("S", d.cbSnapOn), ("T", d.cbTrace)):     # also when the focus is outside the 3D view
+            sc = QShortcut(QKeySequence(key), self.w)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(lambda cb=cb: self._toggleKey(cb))
+            self._keys.append(sc)
         self.aEdit = self._act("editv", "Edit vertices", d.setEditVertices, checkable=True,
                                tip="Drag vertices of the strings (and of the wireframes selected in Objects) in 3D; "
                                    "Delete removes the vertex under the cursor; saved to the strings GeoPackage")
@@ -147,8 +229,9 @@ class ViewerToolbar:
         tb.addWidget(vb)
         tb.addSeparator()
 
-        # Display
+        # Display: one button, its switches in a menu (they are set once, not worked with)
         self._label("DISPLAY")
+        nDisplay = len(tb.actions())
         self.aEdges = self._act("edges", "Triangle edges", d.cbEdges.setChecked, checkable=True)
         self.aEdges.setChecked(d.cbEdges.isChecked())
         self._connect(d.cbEdges.toggled, lambda on: self._mirror(self.aEdges, on))
@@ -171,7 +254,8 @@ class ViewerToolbar:
                                tip="Section label at the top left: azimuth, look direction, width, offset")
         self.aChip.setChecked(h.chipOn)
         self.aInset = self._act("inset", "Section window", lambda on: h.setInset(on=on), checkable=True,
-                                tip="Plan window of the section line and slab (▾ bottom left / top left)")
+                                tip="Plan window of the section line and slab, shown while a section is drawn (▾ bottom left / "
+                                    "top left)")
         self.aInset.setChecked(h.insetOn)
         mi = QMenu(tb)
         self.aInsetBL = mi.addAction("Bottom left", lambda: self._insetPos("bl"))
@@ -179,10 +263,43 @@ class ViewerToolbar:
         for a in (self.aInsetBL, self.aInsetTL):
             a.setCheckable(True)
         (self.aInsetTL if h.insetPos == "tl" else self.aInsetBL).setChecked(True)
-        self.aInset.setMenu(mi)
-        btn = tb.widgetForAction(self.aInset)
-        if btn is not None:
-            btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        mi.setTitle("Section window position")
+        self.aLogo = self._act("../icon", "QGeo 3D logo", h.setLogo, checkable=True,
+                               tip="QGeo 3D logo at the bottom left of the view, opposite the X Y Z axes")
+        self.aLogo.setChecked(getattr(h, "logoOn", True))
+        self.aLegend = self._act("layers", "Legend", self._legend, checkable=True,
+                                 tip="A small window with the styles of the layers shown in 3D (e.g. Cu and Au "
+                                     "intervals): a layer's legend goes when it is unticked")
+        db = QToolButton()
+        db.setIcon(icon("grid"))
+        db.setText("Display")
+        db.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        db.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        db.setToolTip("What is drawn over the view: triangle edges, block model, coordinate grid, scale bar, "
+                      "section label and window, logo, legend")
+        dm = QMenu(db)
+        dm.setToolTipsVisible(True)
+        for a in tb.actions()[nDisplay:]:
+            tb.removeAction(a)
+            dm.addAction(a)
+            if a is self.aBlocks or a is self.aCoord:
+                dm.addSeparator()
+            if a is self.aInset:
+                dm.addMenu(mi)
+                dm.addSeparator()
+        mz = dm.addMenu("Wheel zoom speed")
+        mz.setToolTipsVisible(True)
+        gz = QActionGroup(mz)
+        cur = h.zoomSpeed()
+        for v, txt in ((1, "Slow (as Qgis2threejs)"), (2, "Normal"), (3, "Fast"), (5, "Faster"), (8, "Fastest")):
+            a = mz.addAction(f"{txt}  ·  {v}×")
+            a.setCheckable(True)
+            a.setChecked(abs(cur - v) < 1e-6)
+            gz.addAction(a)
+            a.triggered.connect(lambda _c=False, v=v: h.setZoomSpeed(v))
+        db.setMenu(dm)
+        tb.addWidget(db)
+        self._displayMenu = dm
         tb.addSeparator()
 
         # Add
@@ -205,6 +322,8 @@ class ViewerToolbar:
         m.addAction("Drillholes: load Micromine database (.DHDB)…", d.loadDhdbDialog)
         m.addAction("Drillholes from CSV / Excel (collars, surveys, intervals)…", lambda: d.tableDrillholesDialog())
         m.addAction("Block model from CSV / Excel…", lambda: d.tableBlocksDialog())
+        m.addSeparator()
+        m.addAction("Elevation (DEM) from the web: Copernicus, SRTM, USGS lidar, GA lidar…", d.openDemDialog)
         m.addSeparator()
         m.addAction("Saved wireframes from strings GeoPackage", d.showSavedWireframes)
         add.setMenu(m)
@@ -237,6 +356,18 @@ class ViewerToolbar:
         sig.connect(slot)
         self._conns.append((sig, slot))
 
+    def _toggleKey(self, cb):
+        """S / T pressed in the 3D window outside the web view (the page handles them itself)."""
+        from qgis.PyQt.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QLineEdit
+        w = QApplication.focusWidget()
+        if isinstance(w, (QLineEdit, QAbstractSpinBox, QComboBox)):
+            return
+        while w is not None:
+            if "Web" in w.metaObject().className() or "RenderWidgetHost" in w.metaObject().className():
+                return
+            w = w.parentWidget()
+        cb.setChecked(not cb.isChecked())
+
     def _mirror(self, action, on):
         try:
             if action.isChecked() != on:
@@ -261,6 +392,11 @@ class ViewerToolbar:
     def _draw(self, on):
         self.dock.bDraw.setChecked(on)
 
+    def syncQueryScope(self, scope):
+        a = getattr(self, "aQScope", {}).get(scope)
+        if a is not None and not a.isChecked():
+            a.setChecked(True)
+
     def _query(self, on):
         if on:
             self._mirror(self.aString, False)
@@ -275,18 +411,45 @@ class ViewerToolbar:
         """Called by the panel whenever the section changes."""
         d = self.dock
         self._mirror(self.aDraw, d.bDraw.isChecked())
-        self.lblOff.setText(f" {d.offset:+.1f} m ")
-        has = d.baseSection is not None
-        for a in self.tb.actions():
-            if a.text() in ("Step towards viewer", "Step away from viewer", "Look along section"):
-                a.setEnabled(has)
+        hz = getattr(d, "secMode", "vertical") == "horizontal"
+        self.lblOff.setText(f" {d.spRL.value():,.1f} mRL " if hz and d.levelOn else " - " if hz else
+                            f" {d.offset:+.1f} m ")
+        self.lblOff.setToolTip("RL of the horizontal section" if hz else "Offset from the drawn section line")
+        self.spWidth.setToolTip("Level thickness" if hz else "Section width")
+        if getattr(self, "_hz", None) != hz:                 # the toolbar shows the current kind's controls
+            self._hz = hz
+            self.aLook.setIcon(icon("plan" if hz else "look"))
+            self.aLook.setText("Look down on level" if hz else "Look along section")
+            self.aBack.setIcon(icon("down" if hz else "back"))
+            self.aFwd.setIcon(icon("up" if hz else "fwd"))
+            self.aBack.setText("Step down" if hz else "Step towards viewer")
+            self.aFwd.setText("Step up" if hz else "Step away from viewer")
+            for a in (self.aLook, self.aBack, self.aFwd):
+                a.setToolTip(a.text())
+        has = d.hasSection()
+        for a in (self.aBack, self.aFwd, self.aLook):
+            a.setEnabled(has)
         has_bm = bool(self.hook.blockModels)
         self.aBlocks.setEnabled(has_bm)
         if has_bm:
             self._mirror(self.aBlocks, any(b not in self.hook.hiddenMeshes for b in self.hook.blockModels))
 
     # ---------------------------------------------------------- status bar
+    def _hideDevButton(self):
+        """Qgis2threejs shows a warning button that opens the browser developer tools whenever the 3D page logs
+        a JavaScript warning or error. Kept hidden (Window ▸ Developer Tools still opens them)."""
+        b = getattr(getattr(self.w, "ui", None), "toolButtonConsoleStatus", None)
+        if b is None:
+            return
+        try:
+            b.hide()
+            b.show = lambda *a: None              # Qgis2threejs calls .show() from Python on each warning
+            b.setMaximumWidth(0)
+        except RuntimeError:
+            pass
+
     def _buildStatus(self):
+        self._hideDevButton()
         sb = self.w.statusBar()
         mono = "font-family:Consolas,monospace; padding:0 6px;"
         self.lblXYZ = QLabel("E —  N —  RL —")
@@ -307,7 +470,7 @@ class ViewerToolbar:
         if not info:
             return
         c = info.get("c")
-        if c:
+        if c and len(c) >= 3 and all(isinstance(v, (int, float)) for v in c[:3]):   # (a point off the scene: none)
             from qgis.core import QgsProject
             crs = QgsProject.instance().crs()
             self.lblXYZ.setText(f"E {c[0]:,.1f}  N {c[1]:,.1f}  RL {c[2]:,.1f}  ·  {crs.authid()}")
@@ -324,7 +487,10 @@ class ViewerToolbar:
             self.hook.queryMode = mode == "Query"
         if self._gpu is None:
             g = self.hook.gpuInfo()
-            self._gpu = g.split(" · ")[0].replace("AMD ", "") + (" · WebGL 1" if "WebGL 1" in g else " · WebGL 2" if g else "") if g else ""
+            from ..core.gpu import short_name
+            self._gpu = short_name(g.split(" · ")[0]) if g else ""       # the card in a few words; full name in the tip
+            with contextlib.suppress(Exception):
+                self.lblGpu.setToolTip(g)
         tris = info.get("tris")
         self.lblGpu.setText(f"{self._gpu}  ·  {tris / 1000:,.0f}k tri" if tris is not None and self._gpu else self._gpu)
 
@@ -390,7 +556,77 @@ class ViewerToolbar:
         if ours:
             self.dock.openDropped(ours)
 
+    # ------------------------------------------------------------------ notices in the 3D window
+    def _buildMsgBar(self):
+        """QGeo 3D's notices (editing off, saved, could not ...) along the top of the 3D view, as in QGIS: a
+        QGIS message bar laid over the view, there only while it has a message."""
+        from qgis.gui import QgsMessageBar
+        from qgis.PyQt.QtCore import QObject, QEvent
+        host = self.w.centralWidget() or self.w
+        bar = self.msgBar = QgsMessageBar(host)
+        bar.setSizePolicy(bar.sizePolicy().horizontalPolicy(), bar.sizePolicy().verticalPolicy())
+
+        class _Fit(QObject):
+            def eventFilter(s, obj, ev):
+                if ev.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+                    self._fitMsgBar()
+                return False
+        self._fit = _Fit(host)
+        host.installEventFilter(self._fit)
+        self._fitMsgBar()
+
+    def _fitMsgBar(self):
+        bar = getattr(self, "msgBar", None)
+        if bar is None:
+            return
+        try:
+            host = bar.parentWidget()
+            bar.setGeometry(0, 0, host.width(), max(bar.sizeHint().height(), 30))
+            bar.raise_()
+        except RuntimeError:
+            pass
+
+    def pushMessage(self, text, level, duration):
+        """A notice shown in the 3D window (while it is on screen)."""
+        bar = getattr(self, "msgBar", None)
+        try:
+            if bar is None or not self.w.isVisible() or self.w.isMinimized():
+                return False
+            bar.pushMessage("QGeo 3D", text, level, duration)
+            self._fitMsgBar()
+            QTimer.singleShot(0, self._fitMsgBar)
+            return True
+        except RuntimeError:                       # the window is going
+            return False
+
+    def _legend(self, on):
+        from .legendwin import LegendWindow
+        lw = getattr(self, "_legendWin", None)
+        if on:
+            if lw is None:
+                lw = self._legendWin = LegendWindow(self.plugin, self.w)
+                lw.onClosed = lambda: self._mirror(self.aLegend, False)
+            lw.show()
+            lw.raise_()
+        elif lw is not None:
+            lw.close()
+
     def remove(self):
+        bar = getattr(self, "msgBar", None)
+        if bar is not None:
+            with contextlib.suppress(Exception):
+                (bar.parentWidget() or self.w).removeEventFilter(self._fit)
+                bar.clearWidgets()
+                bar.deleteLater()
+            self.msgBar = None
+        lw = getattr(self, "_legendWin", None)
+        if lw is not None:
+            with contextlib.suppress(Exception):
+                lw.onClosed = None
+                lw.hide()
+                lw.stop()
+                lw.deleteLater()
+            self._legendWin = None
         c = getattr(self, "_catcher", None)
         if c is not None:
             with contextlib.suppress(Exception):
@@ -412,6 +648,11 @@ class ViewerToolbar:
             except (TypeError, RuntimeError):
                 pass
         self._conns = []
+        for sc in getattr(self, "_keys", []):
+            with contextlib.suppress(RuntimeError):
+                sc.setEnabled(False)
+                sc.deleteLater()
+        self._keys = []
         try:
             sb = self.w.statusBar()
             for lab in self.status:

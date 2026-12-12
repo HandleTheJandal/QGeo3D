@@ -29,8 +29,8 @@ SHORTCUTS = [
         ("Ctrl+Y / Ctrl+Shift+Z", "Redo"),
     ]),
     ("While digitising, measuring or adding triangles", [
-        ("S", "Snapping on / off"),
-        ("T", "Trace along a string (digitising)"),
+        ("S", "Snapping on / off (also the Snap button on the 3D toolbar)"),
+        ("T", "Trace along a string on / off (also the Trace button)"),
         ("Enter / right-click / double-click", "Finish the string"),
         ("Esc", "Cancel the string (twice: stop digitising)"),
     ]),
@@ -104,7 +104,7 @@ def show_about(parent):
     q2t_ver = _version(os.path.dirname(q2t.__file__)) if q2t is not None else "not loaded"
     from qgis.core import Qgis
     html = (f"<h3>QGeo 3D {_version(PKG_DIR)}</h3>"
-            "<p>Mining 3D for the Qgis2threejs window: wireframes, block models, drillholes, sections, "
+            "<p>Mining 3D for the Qgis2threejs window: wireframes, block models, drillholes and drillhole planning, sections, "
             "strings and point clouds, with Micromine / Datamine / Surpac / Vulcan / Leapfrog files.</p>"
             f"<p>By Jandals · GNU GPL v2 or later<br>Needs Qgis2threejs (installed: {q2t_ver}) · "
             f"QGIS {Qgis.QGIS_VERSION}</p>"

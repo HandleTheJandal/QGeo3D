@@ -14,7 +14,7 @@ import os
 import numpy as np
 from qgis.PyQt.QtCore import QObject, QTimer, pyqtSignal
 from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsFeature, QgsField, QgsFields, QgsGeometry,
-                       QgsLineString, QgsPoint, QgsProject, QgsVectorFileWriter, QgsVectorLayer, QgsWkbTypes)
+                       QgsLineString, QgsPoint, QgsProject, QgsVectorFileWriter)
 
 from .compat import enum, field_type
 from .q2thook import is_protected, log
@@ -30,9 +30,13 @@ def _b64(arr):
     return base64.b64encode(np.ascontiguousarray(arr).tobytes()).decode("ascii")
 
 
-def polyline_payload(polylines, color="#00c8ff", snap="ends", point_size=0, point_color=None):
+def polyline_payload(polylines, color="#00c8ff", snap="ends", point_size=0, point_color=None, line_colors=None):
     """polylines: list of (n,3) float64 arrays in map coords -> overlay spec for Q2T4.setOverlay.
-    snap: 'ends' (first/last vertex of each polyline, i.e. interval boundaries) or 'all'."""
+    snap: 'ends' (first/last vertex of each polyline, i.e. interval boundaries) or 'all'.
+    line_colors: optional (r, g, b) 0-255 per polyline (its QGIS symbol colour, say)."""
+    if line_colors is not None:
+        keep = [i for i, p in enumerate(polylines) if len(p) >= 2]
+        line_colors = [line_colors[i] for i in keep]
     polylines = [np.asarray(p, dtype=np.float64).reshape(-1, 3) for p in polylines if len(p) >= 2]
     if not polylines:
         return None
@@ -56,6 +60,10 @@ def polyline_payload(polylines, color="#00c8ff", snap="ends", point_size=0, poin
     }
     if point_color:
         spec["pointColor"] = point_color
+    if line_colors is not None:
+        vc = np.vstack([np.tile(np.asarray(c, np.uint8).reshape(1, 3), (len(p), 1))
+                        for p, c in zip(polylines, line_colors)])
+        spec["colors"] = _b64(vc.astype(np.uint8))
     return spec
 
 
@@ -124,7 +132,9 @@ class StringStore(QObject):
         self._debounce.timeout.connect(self.changed)
 
     # ---------------------------------------------------------------- file
-    def open(self, path, crs):
+    def open(self, path, crs, create_layer=True):
+        """Use path's strings table. A new file is made with one; a file that holds no strings table yet (only
+        saved wireframes, say) gets one added - unless create_layer is False (just looking)."""
         if is_protected(path):
             raise PermissionError(f"Ringfenced location, not writing strings to: {path}")
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -140,6 +150,10 @@ class StringStore(QObject):
                 log(f"Strings GeoPackage CRS check failed: {e}")
         from .crs import open_gpkg_layer
         lyr = open_gpkg_layer(path, LAYER_NAME, "QGeo 3D strings")
+        if not lyr.isValid() and create_layer and os.path.exists(path):
+            self._create(path, crs, add=True)          # the file is there, its strings table isn't: add it
+            log(f"Strings table added to {path}")
+            lyr = open_gpkg_layer(path, LAYER_NAME, "QGeo 3D strings")
         if not lyr.isValid():
             raise IOError(f"Cannot open strings layer in {path}")
         self._disconnect()
@@ -169,7 +183,7 @@ class StringStore(QObject):
         except Exception as e:
             log(f"Strings: could not add the 'layer' field: {e}")
 
-    def _create(self, path, crs):
+    def _create(self, path, crs, add=False):
         fields = QgsFields()
         fields.append(QgsField("string_no", field_type("int")))
         fields.append(QgsField("name", field_type("string")))
@@ -180,6 +194,9 @@ class StringStore(QObject):
         opts = QgsVectorFileWriter.SaveVectorOptions()
         opts.driverName = "GPKG"
         opts.layerName = LAYER_NAME
+        if add:                                  # into an existing GeoPackage: its other tables stay
+            opts.actionOnExistingFile = enum("QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer",
+                                             "QgsVectorFileWriter.CreateOrOverwriteLayer")
         w = QgsVectorFileWriter.create(path, fields, enum("Qgis.WkbType.LineStringZ", "QgsWkbTypes.LineStringZ"),
                                        crs if crs.isValid() else QgsCoordinateReferenceSystem(),
                                        QgsProject.instance().transformContext(), opts)
@@ -386,6 +403,7 @@ def save_wireframe(path, mesh, name="", string_nos=(), sg=None, stats=None, crs=
     from osgeo import ogr
     if is_protected(path):
         raise PermissionError(f"Ringfenced location, not writing wireframes to: {path}")
+    own_stats = not stats
     stats = stats or mesh.stats()
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -427,19 +445,21 @@ def save_wireframe(path, mesh, name="", string_nos=(), sg=None, stats=None, crs=
     feat.SetField("strings", ",".join(str(n) for n in string_nos))
     feat.SetField("triangles", int(stats["triangles"]))
     feat.SetField("closed", 1 if stats.get("closed") else 0)
-    feat.SetField("area_m2", float(stats.get("area", 0.0)))
+    from .units import m_per_unit, to_m2, to_m3     # stored in m² / m³ (stats in the project's units, or the
+    f = m_per_unit(crs) if own_stats and crs is not None else m_per_unit()     # file's for stats of `mesh` itself)
+    feat.SetField("area_m2", to_m2(stats.get("area", 0.0), f))
     if stats.get("volume") is not None:
-        feat.SetField("volume_m3", float(stats["volume"]))
+        feat.SetField("volume_m3", to_m3(stats["volume"], f))
         if sg:
             feat.SetField("sg", float(sg))
-            feat.SetField("tonnes", float(stats["volume"]) * float(sg))
+            feat.SetField("tonnes", to_m3(stats["volume"], f) * float(sg))
     feat.SetField("created", datetime.datetime.now().isoformat(timespec="seconds"))
     err = lyr.CreateFeature(feat)
     ds = None
     if err != 0:
         raise IOError("Failed to write wireframe feature")
     with contextlib.suppress(Exception):
-        from .crs import repair_gpkg_crs, stamp_gpkg_crs
+        from .crs import repair_gpkg_crs
         if crs is not None:
             repair_gpkg_crs(path, crs)
     return no
@@ -537,6 +557,23 @@ def delete_section(path, fid):
 
 
 @gdal_soft
+def saved_wireframe_info(path, wf_no):
+    """(string numbers in linking order, closed) of saved wireframe wf_no, or None."""
+    from osgeo import ogr
+    ds = ogr.Open(path)
+    lyr = ds.GetLayerByName(WF_LAYER) if ds is not None else None
+    if lyr is None:
+        return None
+    for feat in lyr:
+        no = _ogr_get(feat, "wf_no")
+        if (no if no is not None else feat.GetFID()) != wf_no:
+            continue
+        txt = _ogr_get(feat, "strings") or ""
+        nos = [int(x) for x in str(txt).replace(";", ",").split(",") if x.strip().lstrip("-").isdigit()]
+        return nos, bool(_ogr_get(feat, "closed"))
+    return None
+
+
 def rename_saved_wireframe(path, wf_no, name):
     """Rename wireframe wf_no in the 'wireframes' layer of a GeoPackage. True if found."""
     from osgeo import ogr

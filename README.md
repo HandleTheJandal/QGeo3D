@@ -1,6 +1,7 @@
 # QGeo 3D
 
-Mining 3D for QGIS: wireframes, block models, drillholes, sections, strings and the file formats of
+Mining 3D for QGIS: wireframes, block models, drillholes and drillhole planning, sections, strings, point
+clouds and the file formats of
 Micromine, Datamine, Surpac, Vulcan and Leapfrog - inside the 3D window of the
 [Qgis2threejs](https://plugins.qgis.org/plugins/Qgis2threejs/) plugin.
 
@@ -13,16 +14,19 @@ adds the mining tools to it. Qgis2threejs itself is not modified.
 2. Install QGeo 3D from the same list, or download a release zip and use **Install from ZIP**.
 3. Its **3D viewer** button opens the Qgis2threejs window with the QGeo 3D toolbar and panel.
 
-Tested on QGIS 3.44 LTR with Qgis2threejs 2.10, and on QGIS 4.2 with Qgis2threejs 3.3 (see *QGIS 4* below).
+Tested on QGIS 3.44 LTR with Qgis2threejs 2.10, and on QGIS 4.4 with Qgis2threejs 3.3 (see *QGIS 4* below).
 
 ## What it does
 
 **3D view**
 - Wireframes with triangle edges; plan / N / E / S / W views, recentre, orbit point, saved views
 - Coordinate grid (mE / mN / mRL), scale bar with the CRS name, view coordinate
-- Vertical sections with stepping and clipping, a section label and a plan window of the section
+- Vertical or horizontal (RL slab) sections with stepping and clipping, a section label and a plan window of the section
 - Query any object; measure length, bearing, plunge and the dip of a plane through three points
 - Section plot to PDF (title block, legend) through a QGIS print layout
+- QGIS 4: one layer list in the 3D window with QGeo 3D menus, linked to the QGIS Layers panel (manual, QGIS to 3D or two-way)
+- Point clouds (LAS / LAZ / COPC) coloured by any of their values; a DEM from the web for the project area
+  (Copernicus, SRTM, USGS 3DEP, GA 5 m lidar), heights in the local datum
 
 **Block models** - Micromine .DAT, Datamine .dm, Vulcan .bmf, Surpac .mdl, Leapfrog / CSV / Excel, OMF
 - Sub-blocked and rotated models (Datamine angles about any axes, Vulcan / Surpac bearing, dip, plunge)
@@ -32,12 +36,16 @@ Tested on QGIS 3.44 LTR with Qgis2threejs 2.10, and on QGIS 4.2 with Qgis2threej
 
 **Drillholes** - Micromine .DHDB, Datamine, CSV / Excel collars, surveys and interval tables
 - Minimum-curvature desurvey; either dip sign convention
-- Intervals as tubes coloured by grade, hole ID and value labels
+- Intervals as tubes coloured by grade (colour editor, or the layer's QGIS style), hole ID and value labels
+- **Drillhole planning**: plan from a target on a wireframe or string, or from a collar; collar on a DEM, a wireframe,
+  a fixed RL or a fixed length; lift and drift; hole prefix and spacing; collar and survey CSV export
 
 **Strings and wireframes**
 - Digitise 3D strings with snapping (drillhole interval ends, strings, surfaces, section plane)
 - Link outlines into solids: branching (one outline into two), holes, tie lines; volume and tonnes
-- Drag vertices of strings and wireframes in 3D
+- Validate finds crossing triangles, cracks and separate pieces; Repair, split, delete triangles or whole wireframes
+- Edit in 3D when the layer is being edited in QGIS (the pencil): select, move, copy, insert and delete on strings,
+  wireframes and any GeoPackage layer; wireframes follow their strings
 
 **Files** (read and write unless noted)
 
@@ -47,6 +55,8 @@ Tested on QGIS 3.44 LTR with Qgis2threejs 2.10, and on QGIS 4.2 with Qgis2threej
 | Strings / points | Micromine .STR / .DAT, Datamine .dm, Surpac .str, DXF, CSV, OMF |
 | Block models | Micromine .DAT, Datamine .dm, Leapfrog CSV (with header), CSV, OMF; Vulcan .bmf and Surpac .mdl read only |
 | Drillholes | Micromine .DHDB, Datamine, CSV / Excel (read) |
+| Grids and models | .grd grids, .gdb line databases, UBC-GIF .msh / .mod inversion models (read) |
+| Point clouds | LAS / LAZ, QGIS point cloud layers (read) |
 
 Files that don't record a coordinate system ask for one on import (changeable afterwards). Drag and
 drop works on the 3D window, the panel and the QGIS window.
@@ -55,6 +65,10 @@ drop works on the 3D window, the panel and the QGIS window.
 grades for any element or oxide with units (Au_OK, AUppm, Cu_pct, CuEq, Li2O_%, U3O8_ppm …), density /
 SG / BD, tonnes, in-situ %, resource category (RESCAT, CLASS, JORC_Class …), and coordinate names with
 grid or datum words (X_MGA94, MGA_E, RL_AHD, Depth (m)).
+
+**Metre and feet projects** - lengths, volumes and areas are in the project's unit (ft³ shown with m³). Tonnage as
+SG to tonnes, SG to short tons, or a tonnage factor (ft³/ton) to short tons. The measure tools show m, km, ft, yd
+or mi. Feet projects use US spelling (color).
 
 ## Protected folders
 

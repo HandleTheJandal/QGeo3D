@@ -25,9 +25,24 @@ def _source(ml):
     return path, (m.group(1) if m else None)
 
 
+_BLOCK_CACHE = {}          # layer id -> (name, source, field names) and the answer: asked for every layer, often
+
+
 def is_block_layer(ml):
     if not isinstance(ml, QgsVectorLayer) or ml.geometryType() != Qgis.GeometryType.Point:
         return False
+    sig = (ml.name(), ml.source(), tuple(ml.fields().names()))
+    hit = _BLOCK_CACHE.get(ml.id())
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    if len(_BLOCK_CACHE) > 2000:
+        _BLOCK_CACHE.clear()
+    res = _is_block_layer(ml)
+    _BLOCK_CACHE[ml.id()] = (sig, res)
+    return res
+
+
+def _is_block_layer(ml):
     name = ml.name().lower()
     if "(block centres" in name:
         return True
@@ -123,24 +138,211 @@ class BlockLayerTree(QObject):
         if self._sync:
             return
         item = self.model.itemFromIndex(topLeft)
+        quick = getattr(self.plugin, "quickRows", None)
+        if quick is not None and quick.owns(item):          # a shortcut row of the 'QGeo 3D' arrangement
+            if Qt.ItemDataRole.CheckStateRole in roles:
+                quick.toggled(item)
+            return
+        rows = getattr(self.plugin, "objRows", None)
+        if rows is not None and rows.owns(item):            # a QGeo 3D object's row, not a layer
+            if Qt.ItemDataRole.CheckStateRole in roles:
+                rows.toggled(item)
+            return
+        tl = getattr(self.plugin, "treeLayout", None)
+        tl = tl if tl is not None and tl.active else None
+        if tl is not None and tl.isGroup(item):                # a group's checkbox: as in QGIS
+            if Qt.ItemDataRole.CheckStateRole in roles:
+                self._groupToggled(tl, item)
+            return
+        hidden = tl is not None and item is not None and tl.hiddenByGroup(item)
         ml = QgsProject.instance().mapLayer(item.data()) if item is not None and isinstance(item.data(), str) else None
+        if hidden and Qt.ItemDataRole.CheckStateRole in roles and item.data(Qt.ItemDataRole.UserRole + 2) == "layer":
+            # ticked / unticked under an unticked group: only the tick changes, nothing is drawn
+            checked = item.checkState() == Qt.CheckState.Checked
+            lyr = self.wnd.settings.getLayer(item.data())
+            if lyr is not None and lyr.visible:
+                lyr.visible = False
+                with contextlib.suppress(Exception):
+                    self.wnd.controller.hideLayer(lyr)
+            tl.setHeld(item.data(), checked)
+            self._sync = True
+            try:
+                tl.mark(item)
+            finally:
+                self._sync = False
+            ls = getattr(self.plugin, "layerSync", None)
+            if ls is not None and ml is not None:
+                ls.fromView(ml.id(), checked)
+            return
+        from .hostedpc import is_cloud_layer
+        if Qt.ItemDataRole.CheckStateRole in roles and ml is not None and is_cloud_layer(ml):
+            on = item.checkState() == Qt.CheckState.Checked     # a point cloud layer: QGeo 3D draws it
+            self._bold(item, on)
+            dock = self.plugin._ensureDock()
+            if not dock.hostedPc.show(ml, on) and on:
+                self._setCheck(item, False)
+                return
+            ls = getattr(self.plugin, "layerSync", None)
+            if ls is not None:
+                ls.fromView(ml.id(), on)
+            return
+        if Qt.ItemDataRole.CheckStateRole in roles and ml is not None and self._isStringsLayer(ml):
+            on = item.checkState() == Qt.CheckState.Checked     # the strings table: QGeo 3D draws its strings
+            self._noQ2T(ml)
+            self._bold(item, on)
+            QTimer.singleShot(0, lambda v=on: self._stringsShow(v))
+            ls = getattr(self.plugin, "layerSync", None)
+            if ls is not None:
+                ls.fromView(ml.id(), on)
+            return
+        from .hostedwf import is_wireframe_layer
+        if Qt.ItemDataRole.CheckStateRole in roles and ml is not None and is_wireframe_layer(ml):
+            on = item.checkState() == Qt.CheckState.Checked     # a wireframe layer: QGeo 3D draws it
+            self._noQ2T(ml)
+            self._bold(item, on)
+            # drawn after this signal: drawing waits for the 3D page (an event loop), and a list rebuilt meanwhile
+            # would leave the other handlers of this same signal holding a deleted row (QGIS crashed)
+            QTimer.singleShot(0, lambda lid=ml.id(), v=on: self._hostedShow(lid, v))
+            ls = getattr(self.plugin, "layerSync", None)
+            if ls is not None:
+                ls.fromView(ml.id(), on)
+            return
         if Qt.ItemDataRole.CheckStateRole in roles and ml is not None and is_block_layer(ml):
             self._toggle(item, ml, item.checkState() == Qt.CheckState.Checked)
+            ls = getattr(self.plugin, "layerSync", None)
+            if ls is not None:                              # two-way link (as it ended up: a load can be
+                ls.fromView(ml.id(), item.checkState() == Qt.CheckState.Checked)     # cancelled)
             return
+        if Qt.ItemDataRole.CheckStateRole in roles and ml is not None and item.checkState() == Qt.CheckState.Checked:
+            self._flatFirstTime(ml)
         self.tv.treeDataChanged(topLeft, bottomRight, roles)
         if Qt.ItemDataRole.CheckStateRole in roles and ml is not None:     # a Qgis2threejs layer: Objects list
             try:
-                self.plugin._ensureDock().q2tLayerToggled(ml.id(), item.checkState() == Qt.CheckState.Checked)
+                on = item.checkState() == Qt.CheckState.Checked
+                self.plugin._ensureDock().q2tLayerToggled(ml.id(), on)
+                ls = getattr(self.plugin, "layerSync", None)
+                if ls is not None:
+                    ls.fromView(ml.id(), on)                # two-way link: the QGIS Layers panel follows
             except Exception as e:
                 log(f"Objects list: {e}")
 
-    def _toggle(self, item, ml, on):
-        # never let Qgis2threejs build it as points
+    def _groupToggled(self, tl, gitem):
+        """A group ticked / unticked: show or hide the ticked layers below it (their ticks stay)."""
+        from .hostedwf import is_wireframe_layer
+        tl.groupToggled(gitem)
+        dock = self.plugin._ensureDock()
+        rows = tl.layerRowsUnder(gitem)
+        busy = getattr(self.plugin, "busy", None)
+        if busy is not None:
+            busy.start(("Showing" if gitem.checkState() == Qt.CheckState.Checked else "Hiding") + f" {gitem.text()}")
+        self._sync = True
+        try:
+            for row in rows:
+                lid = row.data()
+                checked = row.checkState() == Qt.CheckState.Checked
+                on = checked and not tl.hiddenByGroup(row)
+                tl.mark(row)
+                if not checked:
+                    continue
+                tl.setHeld(lid, not on)
+                ml = QgsProject.instance().mapLayer(lid) if isinstance(lid, str) else None
+                try:
+                    from .hostedpc import is_cloud_layer
+                    if ml is not None and is_cloud_layer(ml):
+                        dock.hostedPc.show(ml, on)
+                        self._bold(row, on)
+                    elif ml is not None and self._isStringsLayer(ml):
+                        self._noQ2T(ml)
+                        self._bold(row, on)
+                        QTimer.singleShot(0, lambda v=on: self._stringsShow(v))
+                    elif ml is not None and is_wireframe_layer(ml):
+                        self._noQ2T(ml)
+                        QTimer.singleShot(0, lambda i=lid, v=on: self._hostedShow(i, v, toggled=False))
+                    elif ml is not None and is_block_layer(ml):
+                        self._toggle(row, ml, on)
+                    else:
+                        lyr = self.wnd.settings.getLayer(lid)
+                        if lyr is None:
+                            continue
+                        if on and not lyr.visible:
+                            lyr.visible = True
+                            if not lyr.properties:
+                                if ml is not None:
+                                    self._flatFirstTime(ml)
+                                    lyr = self.wnd.settings.getLayer(lid)
+                                if not lyr.properties:
+                                    lyr.properties = self.wnd.getDefaultProperties(lyr)
+                            self.wnd.controller.taskManager.addBuildLayerTask(lyr)
+                        elif not on and lyr.visible:
+                            lyr.visible = False
+                            self.wnd.controller.hideLayer(lyr)
+                        self._bold(row, on)
+                    if ml is not None:
+                        dock.q2tLayerToggled(ml.id(), on)
+                except Exception as e:
+                    log(f"Group {gitem.text()}: {lid}: {e}")
+        finally:
+            self._sync = False
+            if busy is not None:
+                busy.stop()
+
+    def _isStringsLayer(self, ml):
+        """A QGIS layer reading QGeo 3D's strings table: QGeo 3D draws its strings (QGIS style), not Qgis2threejs."""
+        try:
+            dock = self.plugin._ensureDock()
+            return getattr(dock.store, "layer", None) is not None and dock._activeKey(ml) == "store"
+        except Exception:
+            return False
+
+    def _stringsShow(self, on):
+        try:
+            dock = self.plugin._ensureDock()
+            dock.hook.setOverlayVisible("strings", on)
+            dock._fillWfList()
+        except Exception as e:
+            log(f"Strings layer: {e}")
+
+    def _hostedShow(self, lid, on, toggled=True):
+        """A wireframe layer (QGeo 3D draws it) shown / hidden - run after the tick's signal, see _changed."""
+        ml = QgsProject.instance().mapLayer(lid)
+        if ml is None:
+            return
+        try:
+            dock = self.plugin._ensureDock()
+            dock.hostedWf.show(ml, on)
+            if toggled:
+                dock.q2tLayerToggled(lid, on)
+        except Exception as e:
+            log(f"Wireframe layer: {e}")
+
+    def _flatFirstTime(self, ml):
+        """A raster shown for the first time that isn't an elevation (geophysics grid, depth slice, image): flat
+        at an RL with itself draped, not its values as heights. Changed on its Layer page."""
+        from qgis.core import QgsRasterLayer
+        from . import q2tlayers as Q
+        if not isinstance(ml, QgsRasterLayer) or Q.is_elevation(ml):
+            return
+        lyr = self.wnd.settings.getLayer(ml.id())
+        if lyr is None or lyr.properties:
+            return                                       # set up before: as it was left
+        try:
+            c = lyr.clone()
+            c.properties = Q.flat_defaults(self.wnd, lyr)
+            self.wnd.settings.setLayer(c)
+        except Exception as e:
+            log(f"Flat grid {ml.name()}: {e}")
+
+    def _noQ2T(self, ml):
+        """Qgis2threejs doesn't build this layer (QGeo 3D draws it)."""
         lyr = self.wnd.settings.getLayer(ml.id())
         if lyr is not None and lyr.visible:
             lyr.visible = False
             with contextlib.suppress(Exception):
                 self.wnd.controller.hideLayer(lyr)
+
+    def _toggle(self, item, ml, on):
+        # never let Qgis2threejs build it as points
+        self._noQ2T(ml)
         self._bold(item, on)
         bid = "bm:" + bm_name(ml)
         if on:
@@ -184,6 +386,15 @@ class BlockLayerTree(QObject):
         it = self.tv.itemFromLayerId(layerId)
         if it is not None and (it.checkState() == Qt.CheckState.Checked) != on:
             it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+
+    def isLayerShown(self, layerId):
+        """Whether a layer is in the 3D view: its tick in the list (a block-centre layer's tick follows its
+        block model, which Qgis2threejs itself never counts as a visible layer)."""
+        it = self.tv.itemFromLayerId(layerId)
+        if it is not None:
+            return it.checkState() == Qt.CheckState.Checked
+        lyr = self.wnd.settings.getLayer(layerId)
+        return bool(lyr is not None and lyr.visible)
 
     def zoomLayer(self, layerId):
         """Objects list double-click: show the layer, then zoom to it (as the context menu does)."""
@@ -248,9 +459,28 @@ class BlockLayerTree(QObject):
         canvas.setExtent(ext)
         canvas.refresh()
 
+    def _blockItem(self, layerId):
+        it = self.tv.itemFromLayerId(layerId)
+        ml = QgsProject.instance().mapLayer(layerId)
+        return (it, ml) if it is not None and ml is not None and is_block_layer(ml) else (None, None)
+
+    def zoomBlocks(self, layerId):
+        item, ml = self._blockItem(layerId)
+        bid = self._ensureShown(item, ml) if ml is not None else None
+        if bid:
+            self.hook.zoomTo(bid)
+
+    def showBlocks(self, layerId):
+        item, ml = self._blockItem(layerId)
+        if ml is not None and self._ensureShown(item, ml):
+            self.plugin._ensureDock().showTab("Blocks")
+
     def _props(self, *_):
         item, ml = self._current()
         if ml is None:
+            act = getattr(self.plugin, "layerListActivated", None)      # QGIS 4: QGeo 3D's own style
+            if act is not None and act():
+                return None
             return self.tv.onDoubleClicked()
         if self._ensureShown(item, ml):
             self.plugin._ensureDock().showTab("Blocks")
@@ -264,7 +494,8 @@ class BlockLayerTree(QObject):
             yield from self._items(ch)
 
     def syncChecks(self):
-        """Ticks of block-centre layers follow their block model's visibility."""
+        """Ticks of block-centre layers follow their block model's visibility, wireframe layers' their drawing."""
+        from .hostedwf import is_wireframe_layer
         if not self.active:
             return
         dock = self.plugin._ensureDock()
@@ -275,6 +506,19 @@ class BlockLayerTree(QObject):
                     continue
                 ml = QgsProject.instance().mapLayer(lid)
                 if ml is None:
+                    continue
+                if self._isStringsLayer(ml):                 # the strings: the tick follows QGeo 3D's strings
+                    self._noQ2T(ml)
+                    shown = "strings" not in self.hook.hiddenOverlays
+                    if (it.checkState() == Qt.CheckState.Checked) != shown:
+                        self._setCheck(it, shown)
+                    self._bold(it, shown)
+                    continue
+                if is_wireframe_layer(ml):                   # drawn by QGeo 3D: the tick follows its drawing
+                    shown = dock.hostedWf.isShown(lid)          # (Qgis2threejs rebuilds its list unticked)
+                    if (it.checkState() == Qt.CheckState.Checked) != shown:
+                        self._setCheck(it, shown)
+                    self._bold(it, shown)
                     continue
                 if not is_block_layer(ml):
                     if it.checkState() == Qt.CheckState.Checked and lid not in getattr(dock, "_q2tPinned", []):
@@ -290,6 +534,9 @@ class BlockLayerTree(QObject):
                         self.wnd.controller.hideLayer(lyr)
                 if (it.checkState() == Qt.CheckState.Checked) != shown:
                     self._setCheck(it, shown)
+                    ls = getattr(self.plugin, "layerSync", None)
+                    if ls is not None:              # shown / hidden as a block model (Objects list, Blocks
+                        ls.fromView(lid, shown)     # tab): with the two-way link QGIS follows that too
                 self._bold(it, shown)
         except RuntimeError as e:                    # window / model gone
             log(f"block layer list: {e}")
@@ -302,10 +549,10 @@ class BlockLayerTree(QObject):
             self._sync = False
 
     def _bold(self, item, on):
-        self._sync = True
+        was, self._sync = self._sync, True
         try:
             f = item.font()
             f.setBold(on)
             item.setFont(f)
         finally:
-            self._sync = False
+            self._sync = was

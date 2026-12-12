@@ -40,7 +40,10 @@ def mesh_items(hook, ids=None):
             continue
         if len(m.vertices) > MAX_MESH_VERTS:
             continue
-        out.append({"id": f"m:{mid}", "pts": np.asarray(m.vertices, float).tolist(), "closed": False})
+        T = np.asarray(m.triangles, np.int64).reshape(-1)
+        unused = np.setdiff1d(np.arange(len(m.vertices)), T)      # corners of deleted triangles: no handles
+        out.append({"id": f"m:{mid}", "pts": np.asarray(m.vertices, float).tolist(), "closed": False,
+                    "skip": unused.tolist()})
     return out
 
 
@@ -178,13 +181,16 @@ def update_saved_wireframe(path, wf_no, mesh, layer_crs=None):
             tin.AddGeometry(tri)
         feat.SetGeometry(tin)
         feat.SetField("closed", 1 if st.get("closed") else 0)
-        feat.SetField("area_m2", float(st.get("area", 0.0)))
+        if feat.GetFieldIndex("triangles") >= 0:
+            feat.SetField("triangles", int(len(mesh.triangles)))
+        from .units import to_m2, to_m3                  # (stored in m² / m³ whatever the project's units)
+        feat.SetField("area_m2", to_m2(st.get("area", 0.0)))
         if st.get("volume") is not None:
-            feat.SetField("volume_m3", float(st["volume"]))
+            feat.SetField("volume_m3", to_m3(st["volume"]))
             i_sg = feat.GetFieldIndex("sg")
             sg = feat.GetField(i_sg) if i_sg >= 0 and feat.IsFieldSetAndNotNull(i_sg) else None
             if sg:
-                feat.SetField("tonnes", float(st["volume"]) * float(sg))
+                feat.SetField("tonnes", to_m3(st["volume"]) * float(sg))
         lyr.SetFeature(feat)
         ok = True
     ds = None
