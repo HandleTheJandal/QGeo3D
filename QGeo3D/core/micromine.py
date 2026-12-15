@@ -208,7 +208,11 @@ def _num(v):
 
 
 def dat_kind(path):
-    """'blockmodel' | 'strings' | 'points' | 'intervals' | 'table' from the fields of a .DAT/.STR."""
+    """'wireframe' | 'blockmodel' | 'strings' | 'points' | 'intervals' | 'table' from the fields of a .DAT/.STR.
+    'wireframe': one half of a points + triangles pair (both files beside each other)."""
+    with contextlib.suppress(Exception):
+        if mesh_dat_role(dat_fields(path)[0]) and find_mesh_pair(path):
+            return "wireframe"
     fields, _rows = read_dat_header(path)
     up = {_norm(f[0]) for f in fields}
     if block_cols(fields):
@@ -398,3 +402,163 @@ def write_points_gpkg(path, out_path, crs):
     ds.CommitTransaction()
     ds = None
     return len(xyz), xyz
+
+
+# ------------------------------------------------------------------ wireframes as .DAT pairs
+# A wireframe written as two data files: points (POINTID, X, Y, Z) and triangles (TRIANGLEID, POINTID1,
+# POINTID2, POINTID3), named <name>pt.dat / <name>tr.dat (also _pt / _tr, _MMpt / _MMtr). Both are read
+# from their header and then as one block of numbers, so files of millions of triangles open quickly.
+_ID = ("POINTID", "PID", "POINT", "ID", "PTID", "POINTNO")
+_TRI = (("POINTID1", "POINTID2", "POINTID3"), ("PID1", "PID2", "PID3"), ("P1", "P2", "P3"))
+
+
+def dat_fields(path, nbytes=1 << 16):
+    """(fields, offset of the first row, row width with its line end, bocu) from a .DAT header alone."""
+    with open(path, "rb") as f:
+        b = f.read(nbytes)
+    bocu = b"BOCU-1" in b[:2048]
+    m = re.search(rb"(\d+)[ \t]*VARIABLES\r?\n", b)
+    if m is None:
+        raise ValueError(f"Not a Micromine data file: {path}")
+    p, fields = m.end(), []
+    for _ in range(int(m.group(1))):
+        e = b.index(b"\r\n", p)
+        ln = b[p:e]
+        long = ln[17:].strip()
+        if long.startswith(b"|"):
+            name = long[1:].decode("cp1252", "replace").strip()
+        else:
+            name = ln[:10].decode("cp1252", "replace").strip()
+        fields.append((name, chr(ln[10]), int(ln[11:14]), int(ln[15:17].strip() or 0)))
+        p = e + 2
+    return fields, p, sum(f[2] for f in fields) + 2, bocu
+
+
+def mesh_dat_role(fields):
+    """'pt' (wireframe points), 'tr' (wireframe triangles) or None."""
+    up = [_norm(f[0]) for f in fields]
+    if any(all(c in up for c in t) for t in _TRI):
+        return "tr"
+    if len(up) <= 8 and any(i in up for i in _ID) and coord_fields(fields):
+        return "pt"
+    return None
+
+
+def _swap(stem):
+    """(other half's stem, this half's role) from a pt / tr file name, or (None, None)."""
+    low = stem.lower()
+    for mine, other in (("pt", "tr"), ("tr", "pt")):
+        if low.endswith(mine):
+            o = stem[:-2] + (other.upper() if stem[-2:].isupper() else other)
+            return o, mine
+    return None, None
+
+
+def find_mesh_pair(path):
+    """(points file, triangles file) for either half of a wireframe .DAT pair, or None."""
+    d, fn = os.path.split(path)
+    stem, ext = os.path.splitext(fn)
+    other, mine = _swap(stem)
+    if other is None:
+        return None
+    cands = [os.path.join(d, other + e) for e in (ext, ext.upper(), ext.lower())]
+    o = next((c for c in cands if os.path.isfile(c)), None)
+    if o is None:
+        return None
+    return (path, o) if mine == "pt" else (o, path)
+
+
+def mesh_dat_name(pt_path):
+    stem = os.path.splitext(os.path.basename(pt_path))[0][:-2]
+    return re.sub(r"[ _\-]*(MM)?[ _\-]*$", "", stem, flags=re.I) or stem
+
+
+def mesh_dat_info(path):
+    """{name, pt, tr, points, triangles} of a wireframe .DAT pair, counted from the file sizes."""
+    pair = find_mesh_pair(path)
+    if pair is None:
+        raise ValueError(f"{os.path.basename(path)}: the other half of the wireframe (pt / tr) is not beside it")
+    out = {"name": mesh_dat_name(pair[0]), "pt": pair[0], "tr": pair[1]}
+    for key, p in (("points", pair[0]), ("triangles", pair[1])):
+        _f, start, w, _b = dat_fields(p)
+        out[key] = max(0, (os.path.getsize(p) - start) // w)
+    return out
+
+
+def _numbers(path, want):
+    """The columns `want` (field names, any case) of a .DAT as a float array (n, len(want))."""
+    fields, start, w, _bocu = dat_fields(path)
+    up = [_norm(f[0]) for f in fields]
+    idx = [up.index(_norm(c)) for c in want]
+    arr = None
+    if all(f[1] == "N" for f in fields):                     # text numbers: parse the whole body at once
+        with open(path, "rb") as f:
+            f.seek(start)
+            body = f.read()
+        body = body.rstrip(b"\x00\x1a \r\n")
+        import io
+        try:                                                 # pandas' C reader: seconds for millions of rows
+            import pandas as pd
+            a = pd.read_csv(io.BytesIO(body), sep=r"\s+", header=None, engine="c", dtype=np.float64).to_numpy()
+            if a.ndim == 2 and a.shape[1] == len(fields):
+                arr = a
+        except Exception:  # nosec B110 - no pandas, or an odd row: numpy below
+            pass
+        if arr is None:
+            with contextlib.suppress(Exception):
+                a = np.loadtxt(io.BytesIO(body), dtype=np.float64, ndmin=2)
+                if a.shape[1] == len(fields):
+                    arr = a
+        del body
+    if arr is None:                                          # binary fields or blanks: row by row
+        _fl, rows = read_dat(path)
+        arr = np.array([[_num(r[i]) if _num(r[i]) is not None else np.nan for i in range(len(fields))]
+                        for r in rows], dtype=np.float64).reshape(-1, len(fields))
+    return arr[:, idx]
+
+
+def read_mesh_dat(path):
+    """Mesh from a wireframe .DAT pair (either half given). Returns (Mesh, info)."""
+    from .mesh import Mesh
+    pair = find_mesh_pair(path)
+    if pair is None:
+        raise ValueError(f"{os.path.basename(path)}: the other half of the wireframe (pt / tr) is not beside it")
+    ptp, trp = pair
+    pf, tf = dat_fields(ptp)[0], dat_fields(trp)[0]
+    up = [_norm(f[0]) for f in pf]
+    idf = pf[next(up.index(i) for i in _ID if i in up)][0]
+    e, n, z = coord_fields(pf)
+    P = _numbers(ptp, [idf, e, n] + ([z] if z else []))
+    tup = [_norm(f[0]) for f in tf]
+    tcols = next(t for t in _TRI if all(c in tup for c in t))
+    T = _numbers(trp, list(tcols))
+    pid = P[:, 0].astype(np.int64)
+    xyz = np.column_stack([P[:, 1], P[:, 2], P[:, 3] if z else np.zeros(len(P))])
+    lut = np.full(int(pid.max()) + 1 if len(pid) else 1, -1, np.int64)
+    lut[pid] = np.arange(len(pid))
+    tri = T.astype(np.int64)
+    inside = (tri >= 0).all(axis=1) & (tri < len(lut)).all(axis=1)
+    tri = np.where(inside[:, None], tri, 0)
+    tri = lut[tri]
+    bad = ~inside | (tri < 0).any(axis=1)
+    tri = tri[~bad]
+    info = {"points": len(pid), "triangles": len(tri), "dropped": int(bad.sum())}
+    mesh = Mesh(xyz, tri, name=mesh_dat_name(ptp), source=ptp)
+    # these files wind triangles clockwise: a closed solid reads inside out - turned the right way here
+    _e, counts = mesh.edges()                 # (kept by the mesh for its stats)
+    if len(counts) and (counts == 2).all():
+        v, f = mesh.vertices, mesh.triangles
+        c = v.mean(axis=0)
+        a, b, cc = v[f[:, 0]] - c, v[f[:, 1]] - c, v[f[:, 2]] - c
+        if float(np.einsum("ij,ij->i", a, np.cross(b, cc)).sum()) < 0:
+            mesh.triangles = f[:, ::-1].copy()
+            info["turned"] = True
+    return mesh, info
+
+
+def is_mesh_dat(path):
+    """True for either half of a wireframe .DAT pair (the other half beside it)."""
+    try:
+        return bool(mesh_dat_role(dat_fields(path)[0])) and find_mesh_pair(path) is not None
+    except Exception:
+        return False

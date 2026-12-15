@@ -16,6 +16,8 @@ the 3D view keeps what was there.
 import contextlib
 import json
 import os
+
+OBJLIST_EXT = (".omf", ".dxf", ".ts", ".pl", ".vs", ".vo", ".so", ".stl", ".ply", ".off", ".xyz", ".pts")   # (opened through the object list: one read a file)
 import shutil
 
 from qgis.core import QgsCoordinateReferenceSystem, QgsProject
@@ -233,10 +235,14 @@ class ProjectState(QObject):
                 m = h.meshes[key]
                 items.append({"kind": "mesh", "path": _store(path), "crs": _crs_str(info.get("crs")), "name": m.name,
                               "look": self._look(h, key)})
-            elif kind == "blocks" and key in h.blockModels and os.path.splitext(path)[1].lower() in BM_EXT:
+            elif kind == "blocks" and key in h.blockModels and (os.path.splitext(path)[1].lower() in BM_EXT or
+                                                               getattr(h.blockModels[key], "table_cfg", None)):
                 bm = h.blockModels[key]
                 e = {"kind": "blocks", "path": _store(path), "crs": _crs_str(info.get("crs")), "name": bm.name,
                      "hidden": key in h.hiddenMeshes}
+                cfg = getattr(bm, "table_cfg", None)
+                if cfg and os.path.splitext(path)[1].lower() not in BM_EXT:   # read from a CSV / Excel table
+                    e["table"] = {k: v for k, v in cfg.items() if k != "path"}
                 if key == getattr(d, "bmId", None):
                     e["view"] = {"field": d.cbBmField.currentText(), "filters": [list(f) for f in d._bmFilters()],
                                  "hide": d.leBmHide.text(), "air": d.cbBmAir.isChecked(),
@@ -335,7 +341,7 @@ class ProjectState(QObject):
                     continue
                 if it.get("kind") == "mesh" and p.lower().endswith(".tridb"):
                     tridb.setdefault(p, []).append(it)
-                elif (it.get("kind") == "mesh" and p.lower().endswith(".omf")) or it.get("kind") == "omf":
+                elif (it.get("kind") == "mesh" and p.lower().endswith(OBJLIST_EXT)) or it.get("kind") == "omf":
                     omf.setdefault(p, []).append(it)            # one read per file, no element picker
                 elif it.get("kind") == "cloud":
                     self._cloud(d, it)
@@ -345,9 +351,15 @@ class ProjectState(QObject):
                     self._blocks(d, it)
             for p, its in omf.items():
                 try:
-                    from ..core import omf1
+                    from ..core import asciiformats, omf1
+                    R = omf1 if p.lower().endswith(".omf") else asciiformats
                     names = {i.get("name") for i in its}
-                    uids = [u for u, nm, _k, _i in omf1.summary(p) if nm in names]
+                    summ = R.summary(p)
+                    uids = [u for u, nm, _k, _i in summ if nm in names]
+                    found = {nm for _u, nm, _k, _i in summ}
+                    for i in its:                    # (a mesh read whole, e.g. a faces-only DXF: as before)
+                        if i.get("kind") == "mesh" and i.get("name") not in found:
+                            self._mesh(d, i)
                     if uids:
                         d._reloading = True
                         try:
@@ -356,8 +368,8 @@ class ProjectState(QObject):
                             d._reloading = False
                     for i in its:
                         if i.get("hidden") and i.get("kind") == "omf":
-                            name0 = os.path.splitext(os.path.basename(p))[0]
-                            d.setObjectShown("overlay", f"omf:{name0}:{i['name']}", False)
+                            from .tools import omf_key
+                            d.setObjectShown("overlay", omf_key(p, i["name"]), False)
                 except Exception as e:
                     log(f"Could not read {p} again: {e}")
             for p, its in tridb.items():
@@ -433,7 +445,10 @@ class ProjectState(QObject):
     def _blocks(self, d, it):
         from ..core.blockmodel import BlockModel
         try:
-            bm = BlockModel.load(it["path"])
+            if it.get("table"):                            # a CSV / Excel table: read with the same spec
+                bm = d._tableBlockModel(dict(it["table"], path=it["path"]))
+            else:
+                bm = BlockModel.load(it["path"])
         except Exception as e:
             log(f"Could not read block model {it['path']} again: {e}")
             return

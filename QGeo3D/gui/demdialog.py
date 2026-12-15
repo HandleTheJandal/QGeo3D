@@ -7,7 +7,7 @@ import os
 from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry,
                        QgsHillshadeRenderer, QgsMapLayer, QgsPointXY, QgsProject, QgsRasterLayer, QgsRectangle)
 from qgis.gui import QgsMapTool, QgsRubberBand
-from qgis.PyQt.QtCore import Qt, QTimer
+from qgis.PyQt.QtCore import QThread, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
                                  QDialogButtonBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
@@ -17,6 +17,24 @@ from qgis.PyQt.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, 
 from ..core import demsources as D
 
 BIG_MB = 200.0
+_RUNNING = []          # source checks still running (kept alive until they finish, even if the dialog closes)
+
+
+class _Checker(QThread):
+    """Asks every source about the area in the background; a row as each answers, then all of them sorted."""
+    row = pyqtSignal(object)
+    done = pyqtSignal(object)
+
+    def __init__(self, ll, gen):
+        super().__init__()
+        self.ll, self.gen = ll, gen
+
+    def run(self):
+        try:
+            rows = D.availability(self.ll, on_row=lambda r: self.row.emit((self.gen, r)))
+        except Exception:  # nosec B110 - never leave the dialog waiting
+            rows = []
+        self.done.emit((self.gen, rows))
 
 
 def target_crs(project_crs, lon, lat):
@@ -210,6 +228,10 @@ class DemDialog(QDialog):
                               "CGVD2013, NZVD2016, ODN...). This source's heights are on a global geoid: converting "
                               "moves them to the local datum (via the national geoid model; the grids are fetched "
                               "when first needed)")
+        self.cbFill = QCheckBox("Fill the gaps from the next sources")
+        self.cbFill.setChecked(True)
+        self.cbFill.setToolTip("Where this source has no heights, take them from the next finest source that has, "
+                               "and so on - one DEM with no holes. The heights all end in one vertical datum")
         self.cbOrig = QCheckBox("Also keep the original (clipped, in the source's own coordinate system)")
         self.lblCrs = QLabel("")
         self.lblCrs.setStyleSheet("color:#555;")
@@ -217,8 +239,9 @@ class DemDialog(QDialog):
         ol.addWidget(self.spCell, 0, 1)
         ol.addWidget(self.lblSize, 0, 2)
         ol.addWidget(self.cbAhd, 1, 0, 1, 3)
-        ol.addWidget(self.cbOrig, 2, 0, 1, 3)
-        ol.addWidget(self.lblCrs, 3, 0, 1, 3)
+        ol.addWidget(self.cbFill, 2, 0, 1, 3)
+        ol.addWidget(self.cbOrig, 3, 0, 1, 3)
+        ol.addWidget(self.lblCrs, 4, 0, 1, 3)
         ol.setColumnStretch(2, 1)
         v.addWidget(go)
 
@@ -384,23 +407,47 @@ class DemDialog(QDialog):
         a = self.area()
         self.tbl.setRowCount(0)
         self._rows = []
+        self._gen = getattr(self, "_gen", 0) + 1
         if a is None:
             self.lblNote.setText("")
+            self._picked()
             return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.lblNote.setText("Checking which sources cover the area…")
-        QApplication.processEvents()
-        try:
-            rows = D.availability(a[2])
-        finally:
-            QApplication.restoreOverrideCursor()
+        self.lblNote.setText("Checking which sources cover the area… (you can change the area meanwhile)")
+        self.bCheck.setEnabled(False)
+        th = _Checker(a[2], self._gen)
+        th.row.connect(self._gotRow)
+        th.done.connect(self._gotAll)
+        th.finished.connect(lambda t=th: _RUNNING.remove(t) if t in _RUNNING else None)
+        _RUNNING.append(th)
+        th.start()
+
+    def _gotRow(self, msg):
+        gen, r = msg
+        if gen != getattr(self, "_gen", -1):
+            return
+        self._rows.append(r)
+        self._fill(final=False)
+
+    def _gotAll(self, msg):
+        gen, rows = msg
+        if gen != getattr(self, "_gen", -1):
+            return
         self._rows = rows
-        rec = D.recommended(rows)
+        self.bCheck.setEnabled(True)
+        self._fill(final=True)
+
+    def _fill(self, final):
+        keep = self.source()
+        rows = self._rows
+        order = {s.key: i for i, s in enumerate(D.SOURCES)}
+        rows.sort(key=lambda r: (round(r[0].cell, 3), order[r[0].key]))
+        rec = D.recommended(rows) if final else None
+        self.tbl.blockSignals(True)
         self.tbl.setRowCount(len(rows))
         pick = None
-        for i, (s, ok, detail) in enumerate(rows):
+        for i, (s, ok, detail, _f) in enumerate(rows):
             name = s.name + ("   ★ recommended" if s is rec else "")
-            vals = [name, f"{s.cell:g} m", s.surface, D.VNAMES.get(s.vdatum, ""), detail]
+            vals = [name, s.celltext, s.surface, D.VNAMES.get(s.vdatum, ""), detail]
             for j, t in enumerate(vals):
                 it = QTableWidgetItem(t)
                 it.setToolTip(f"{s.name}\n{s.note}".strip())
@@ -411,26 +458,44 @@ class DemDialog(QDialog):
                     f.setBold(True)
                     it.setFont(f)
                 self.tbl.setItem(i, j, it)
-            if s is rec:
+            if (keep is not None and s is keep) or (keep is None and s is rec):
                 pick = i
         self.tbl.resizeColumnsToContents()
         self.tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tbl.blockSignals(False)
         if pick is not None:
             self.tbl.selectRow(pick)
-        self.lblNote.setText("The best source here is recommended - choose any that covers the area."
-                             if rec else "No source covers this area.")
+        if final:
+            self.lblNote.setText("The best source here is recommended - choose any that covers the area."
+                                 if rec else "No source covers this area.")
+        else:
+            self.lblNote.setText(f"Checking which sources cover the area… ({len(rows)} answered)")
         self._picked()
 
     def source(self):
         rows = self.tbl.selectionModel().selectedRows() if self.tbl.selectionModel() else []
         if not rows or rows[0].row() >= len(self._rows):
             return None
-        s, ok, _d = self._rows[rows[0].row()]
+        s, ok, _d, _f = self._rows[rows[0].row()]
         return s if ok is not False else None
+
+    def _fillers(self, s):
+        """The sources that would fill this one's gaps, or [] when it covers the area."""
+        row = next((r for r in self._rows if r[0] is s), None)
+        if row is None or (row[3] is not None and row[3] >= 0.995):
+            return []
+        return D.gap_fillers(self._rows, s)
 
     def _picked(self):
         s = self.source()
         self.bOk.setEnabled(s is not None)
+        fl = self._fillers(s) if s is not None else []
+        self.cbFill.setVisible(bool(fl))
+        if fl:
+            row = next(r for r in self._rows if r[0] is s)
+            cov = f"{row[3]:.0%} of the area" if row[3] is not None else "part of the area"
+            self.cbFill.setText(f"Fill the gaps from the next sources ({s.name} covers {cov}; then "
+                                + ", ".join(f.name for f in fl) + ")")
         if s is None:
             return
         a = self.area()
@@ -498,9 +563,9 @@ class DemDialog(QDialog):
                         QMessageBox.StandardButton.Yes:
                     return
                 to_v = None
-        name = f"DEM {s.key} {cell:g}{self._u()}" .replace("cop30", "Copernicus30").replace("cop90", "Copernicus90") \
-            .replace("usgs1", "USGS1m").replace("usgs10", "USGS10m").replace("ga5", "GA5m").replace("srtm", "SRTM")
-        name = name.replace(" ", "_") + (f"_{D.VSHORT.get(to_v, to_v)}" if to_v else "")
+        fill = self._fillers(s) if self.cbFill.isVisible() and self.cbFill.isChecked() else []
+        name = f"DEM_{s.short}{'_filled' if fill else ''}_{cell:g}{self._u()}" + \
+            (f"_{D.VSHORT.get(to_v, to_v)}" if to_v else "")
         out = self.dock._pickSaveTif(name, None, "Save the DEM as a GeoTIFF")
         if not out:
             return
@@ -516,9 +581,15 @@ class DemDialog(QDialog):
             prog.setValue(int(1000 * max(0.0, min(1.0, f))))
             QApplication.processEvents()
         try:
-            res = D.build(s.key, (rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum()), tgt.toWkt(),
-                          out, cell=cell, vdatum_to=to_v, keep_original=orig, cancel=prog.wasCanceled, progress=progress,
-                          shape_wkt=shape.asWkt() if shape is not None else None)
+            box = (rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum())
+            if fill:
+                res = D.build_filled([s.key] + [f.key for f in fill], box, tgt.toWkt(), out, cell=cell, vdatum_to=to_v,
+                                     keep_original=orig, cancel=prog.wasCanceled, progress=progress,
+                                     shape_wkt=shape.asWkt() if shape is not None else None)
+            else:
+                res = D.build(s.key, box, tgt.toWkt(), out, cell=cell, vdatum_to=to_v, keep_original=orig,
+                              cancel=prog.wasCanceled, progress=progress,
+                              shape_wkt=shape.asWkt() if shape is not None else None)
         except D.Cancelled:
             prog.close()
             for p in (out, orig):
@@ -563,7 +634,12 @@ class DemDialog(QDialog):
             if o.isValid():
                 prj.addMapLayer(o, False)
                 grp.addLayer(o).setItemVisibilityChecked(False)
-        self.dock.plugin._msg(f"DEM added: {base} - {res['source']}, {res['cell']:g} {u}, heights {res['vdatum']}"
+        gaps = ""
+        if res.get("filled") is not None:
+            gaps = "; ".join(f"{nm} filled {sh:.0%}" if sh is not None else f"{nm} couldn't be read"
+                             for nm, sh in res["filled"])
+            gaps = f" ({gaps}" + (f"; {res['gaps']:.0%} still empty" if res.get("gaps", 0) > 0.001 else "") + ")"
+        self.dock.plugin._msg(f"DEM added: {base} - {res['source']}{gaps}, {res['cell']:g} {u}, heights {res['vdatum']}"
                               + (" in feet" if u == "ft" else "") + " "
                               f"({res['path']}). It is a surface in the 3D view (Height ▸ On a surface).",
                               Qgis.MessageLevel.Success, 12)

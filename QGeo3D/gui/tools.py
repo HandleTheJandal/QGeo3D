@@ -1818,8 +1818,8 @@ class ToolsMixin:
         if ml is None:
             return None
         from ..core import lock
-        if lock.is_locked(ml):                           # only while it is being edited (QGIS's pencil)
-            return None
+        if lock.is_locked(ml) or lock.is_drillholes(ml):  # only while it is being edited (QGIS's pencil); never
+            return None                                   # real drillholes
         bt = getattr(self.plugin, "blockTree", None)
         if bt is not None and not bt.isLayerShown(lid):
             return None
@@ -2490,12 +2490,17 @@ class LeapfrogMixin:
             return self.openOmf(path)
 
     def openOmf(self, path, crs=None, uids=None):
+        """An .omf file, or one of the other files that can hold several objects (.ts .pl .vs .vo .stl .ply .off
+        .xyz .pts .dxf): surfaces, lines, points and block models, picked from a list when there are several."""
         import numpy as np
-        from ..core import omf1
+        from ..core import omf1, asciiformats
         from ..core.crs import transform_xyz
         from .pickdialog import pick_items
+        is_omf = path.lower().endswith(".omf")
+        R = omf1 if is_omf else asciiformats
+        title = "Open Mining Format" if is_omf else os.path.basename(path)
         try:
-            items = omf1.summary(path)
+            items = R.summary(path)
         except Exception as e:
             self.plugin._msg(f"{os.path.basename(path)}: {e}", Qgis.MessageLevel.Critical, 12)
             return None
@@ -2505,7 +2510,7 @@ class LeapfrogMixin:
         if uids is None:
             rows = [(f"{nm}  ·  {kind}" + (f"  ·  {info}" if info else ""), kind != "grid surface", "")
                     for _u, nm, kind, info in items]
-            sel = pick_items(self, "Open Mining Format", f"<b>{os.path.basename(path)}</b>: tick the elements to open.",
+            sel = pick_items(self, title, f"<b>{os.path.basename(path)}</b>: tick the elements to open.",
                              rows) if len(items) > 1 else [0]
             if not sel:
                 return None
@@ -2513,12 +2518,17 @@ class LeapfrogMixin:
         els = []
         for u in uids:
             try:
-                els.append(omf1.read_element(path, u))
+                els.append(R.read_element(path, u))
             except Exception as e:
                 self.plugin._msg(str(e), Qgis.MessageLevel.Warning, 8)
         if not els:
             return None
         fresh = crs is None and not getattr(self, "_reloading", False)     # (a reload passes the CRS)
+        from . import placement as PLC
+        raw_els = [dict(e) for e in els] if fresh else None   # (before a tie: for the local-grid hint)
+        els, tie_crs = PLC.place_elements(path, els)             # a local grid tied to real coordinates
+        if tie_crs is not None and tie_crs.isValid():
+            crs = tie_crs
         if crs is None:
             from .crsdialog import ask_source_crs
             pts = [e.get("vertices") if e["kind"] != "blocks" else e["xyz"] @ e["rot"].T + e["origin"] for e in els]
@@ -2567,12 +2577,16 @@ class LeapfrogMixin:
                     pl = [v[c] for c in polys]
                 else:
                     pl = [v[i:i + 1] for i in range(len(v))]
-                key = f"omf:{name0}:{e['name']}"
+                pl, dr = PLC.drape_polys(self, path, pl)                # flat lines / points onto a surface
+                if dr and dr[0]:
+                    self.plugin._msg(f"{e['name']}: {dr[0]:,} of {dr[1]:,} points are off the drape surface "
+                                     "(heights kept)", Qgis.MessageLevel.Warning, 8)
+                key = omf_key(path, e["name"])
                 self.hook.setOverlay(key, mixed_payload(pl, e.get("color") or "#00c8ff", point_size=4))
                 uid = e.get("uid") or next((u for u, nm, _k, _i in items if nm == e["name"]), None)
                 self.registerImport(key, "overlay", path, crs,             # a CRS change reads it again
                                     reload=(lambda c, p=path, u=uid: self.openOmf(p, c, uids=[u])) if uid else None)
-                geo.append((key, k, e["name"], pl))
+                geo.append((key, k, e["name"], pl, e.get("props") if k == "points" else None))
                 done += 1
             elif k == "blocks":
                 from ..core.blockmodel import BlockModel
@@ -2598,6 +2612,9 @@ class LeapfrogMixin:
                 self._addBlockModel(bm, path, crs=crs)
                 done += 1
         self.plugin._msg(f"{done} element(s) from {os.path.basename(path)}", Qgis.MessageLevel.Success, 6)
+        if raw_els is not None:
+            with contextlib.suppress(Exception):
+                PLC.hint(self, path, raw_els)
         if tgt:
             if geo:
                 self._omfToGpkg(tgt, name0, geo)
@@ -2621,7 +2638,9 @@ class LeapfrogMixin:
                 raise IOError(f"can't open {gpkg} for writing")
             have = {ds.GetLayer(i).GetName().lower() for i in range(ds.GetLayerCount())}
             made = []
-            for key, kind, name, pl in geo:
+            for g in geo:
+                key, kind, name, pl = g[:4]
+                props = {k2: v2 for k2, v2 in (g[4] or {}).items()} if len(g) > 4 and g[4] else {}
                 t = base = re.sub(r"[^A-Za-z0-9_]+", "_", f"{name0}_{name}").strip("_") or "omf"
                 i = 2
                 while t.lower() in have:
@@ -2630,8 +2649,15 @@ class LeapfrogMixin:
                 have.add(t.lower())
                 lyr = ds.CreateLayer(t, srs, ogr.wkbLineString25D if kind == "lines" else ogr.wkbPoint25D)
                 lyr.CreateField(ogr.FieldDefn("name", ogr.OFTString))
+                pnames = {}
+                for pn in props:                           # point values (Au, ...) as number fields
+                    fn = re.sub(r"[^A-Za-z0-9_]+", "_", str(pn)).strip("_") or "value"
+                    while fn.lower() in [x.lower() for x in pnames.values()] + ["name", "fid"]:
+                        fn += "_"
+                    pnames[pn] = fn
+                    lyr.CreateField(ogr.FieldDefn(fn, ogr.OFTReal))
                 lyr.StartTransaction()
-                for pts in pl:
+                for ip, pts in enumerate(pl):
                     g = ogr.Geometry(ogr.wkbLineString25D if kind == "lines" else ogr.wkbPoint25D)
                     if kind == "lines":
                         if len(pts) < 2:
@@ -2642,6 +2668,10 @@ class LeapfrogMixin:
                         g.AddPoint(*(float(c) for c in pts[0]))
                     f = ogr.Feature(lyr.GetLayerDefn())
                     f.SetField("name", name)
+                    for pn, fn in pnames.items():
+                        val = float(props[pn][ip]) if kind == "points" and ip < len(props[pn]) else float("nan")
+                        if val == val:
+                            f.SetField(fn, val)
                     f.SetGeometry(g)
                     lyr.CreateFeature(f)
                 lyr.CommitTransaction()
@@ -2663,6 +2693,13 @@ class LeapfrogMixin:
             QTimer.singleShot(0, lambda k=key: self.asQgisLayers(k))   # QGeo 3D's copy follows the layer
         self.plugin._msg(f"{name0}: {len(made)} line / point table(s) saved in {gpkg} and opened in QGIS.",
                          Qgis.MessageLevel.Success, 10)
+
+
+def omf_key(path, name):
+    """The 3D overlay key of a file's lines / points object. An .omf file keeps the name it always had (file name
+    without .omf); the other files keep their suffix, so pts.vs and pts.xyz in one project don't share a key."""
+    base = os.path.basename(path)
+    return f"omf:{os.path.splitext(base)[0] if base.lower().endswith('.omf') else base}:{name}"
 
 
 def grab_view(w, hook=None):

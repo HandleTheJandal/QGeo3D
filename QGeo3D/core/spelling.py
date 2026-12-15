@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Spelling that follows the project's units: 'colour' in metre projects, 'color' in feet (US) projects.
+"""Spelling that follows the project's units: Australian / British in metre projects ('colour', 'centre'), US in
+feet projects ('color', 'center', 'gray', 'canceled' ... see WORDS).
 
 Applied to QGeo 3D's own windows as they are shown (menus, dialogs, the 3D window's toolbar) and to the panel when
 the project CRS changes. Only text people read is changed (labels, buttons, menu items, tooltips, titles, list and
@@ -12,7 +13,39 @@ from qgis.PyQt.QtWidgets import (QAbstractButton, QApplication, QComboBox, QGrou
                                  QTableWidget, QTabWidget, QTreeWidget, QWidget)
 
 _SHOW = QEvent.Type.Show
-_US = [(re.compile(r"\b([Cc])olour"), r"\1olor"), (re.compile(r"\bCOLOUR"), "COLOR")]
+# UK -> US, whole words (and their -s / -ed / -ing forms); the case of the original is kept
+WORDS = {
+    "colour": "color", "colours": "colors", "coloured": "colored", "colouring": "coloring",
+    "centre": "center", "centres": "centers", "centred": "centered", "centring": "centering",
+    "recentre": "recenter", "recentred": "recentered",
+    "metre": "meter", "metres": "meters",
+    "grey": "gray", "greyed": "grayed", "greys": "grays",
+    "cancelled": "canceled", "cancelling": "canceling",
+    "neighbour": "neighbor", "neighbours": "neighbors", "neighbouring": "neighboring",
+    "recognise": "recognize", "recognised": "recognized", "recognises": "recognizes",
+    "normalise": "normalize", "normalised": "normalized",
+    "minimise": "minimize", "minimised": "minimized", "minimises": "minimizes",
+    "maximise": "maximize", "maximised": "maximized", "maximises": "maximizes",
+    "optimise": "optimize", "optimised": "optimized", "optimising": "optimizing",
+    "catalogue": "catalog", "catalogues": "catalogs",
+    "labelled": "labeled", "labelling": "labeling",
+    "behaviour": "behavior", "favourite": "favorite", "analyse": "analyze", "analysed": "analyzed",
+    "organise": "organize", "organised": "organized", "licence": "license",
+}
+_RX = re.compile(r"\b(" + "|".join(sorted(WORDS, key=len, reverse=True)) + r")\b", re.IGNORECASE)
+
+
+def _us_word(m):
+    w = m.group(0)
+    us = WORDS[w.lower()]
+    if w.isupper():
+        return us.upper()
+    if w[0].isupper():
+        return us[0].upper() + us[1:]
+    return us
+
+
+_US = [(_RX, _us_word)]
 
 
 def american():

@@ -20,6 +20,11 @@ from .q2thook import is_protected
 from .compat import gdal_soft
 
 
+# The one-row table that marks a drillhole GeoPackage QGeo 3D built (source, build time, method).
+# GeoPackages from before 0.17.2 carry it under the old name.
+SOURCE_TABLE = "qgeo3d_source"
+SOURCE_TABLES = (SOURCE_TABLE, "q2t4_source")
+
 def _ogr_type(t):
     return ogr.OFTReal if t in ("R", "F") else ogr.OFTInteger if t == "L" else ogr.OFTString
 
@@ -111,7 +116,8 @@ def build_from_tables(collar, survey, intervals, out_path, epsg, source, dip_pos
         for k in surveys:
             surveys[k].sort(key=lambda t: t[0])
 
-    holes, report = {}, {"holes": 0, "no_survey": [], "intervals": {}, "missing_hole": collections.Counter()}
+    holes, report = {}, {"holes": 0, "no_survey": [], "intervals": {}, "missing_hole": collections.Counter(),
+                         "skipped": {}, "overlaps": {}}
     for r in collars:
         hid = hole_key(r.get(c["id"])) if c.get("id") else None
         if hid is None or not c.get("east") or not c.get("north") or r.get(c["east"]) is None or r.get(c["north"]) is None:
@@ -169,7 +175,7 @@ def build_from_tables(collar, survey, intervals, out_path, epsg, source, dip_pos
         lyr.CreateFeature(f)
 
     # intervals
-    taken = {"collars", "traces", "q2t4_source"}
+    taken = {"collars", "traces", *SOURCE_TABLES}
     for spec in intervals:
         rows, ifields = spec["rows"], spec["fields"]
         lname = spec.get("name") or "intervals"
@@ -183,13 +189,20 @@ def build_from_tables(collar, survey, intervals, out_path, epsg, source, dip_pos
         for extra in ("q2t4_mid_x", "q2t4_mid_y", "q2t4_mid_z"):
             lyr.CreateField(ogr.FieldDefn(extra, ogr.OFTReal))
         n_ok = 0
+        placed = collections.defaultdict(list)          # hole -> [(from, to)] placed (to find overlaps)
+        skipped = report["skipped"].setdefault(lname, [])
         ds.StartTransaction()
         for r in rows:
-            h = holes.get(hole_key(r.get(spec["id"])))
+            hid = hole_key(r.get(spec["id"]))
+            h = holes.get(hid)
             d0, d1 = r.get(spec["from"]), r.get(spec["to"])
             if h is None or h[1] is None or d0 is None or d1 is None or d1 <= d0:
                 report["missing_hole"][lname] += 1
+                why = ("not in the collar table" if h is None else "no trace (no survey)" if h[1] is None else
+                       "no from / to" if d0 is None or d1 is None else "to isn't past from")
+                skipped.append((str(r.get(spec["id"])), d0, d1, why))
                 continue
+            placed[hid].append((float(d0), float(d1)))
             path = DS.interval_path(h[1], h[2], d0, d1)
             mid = DS.position(h[1], h[2], (d0 + d1) / 2.0)
             f = ogr.Feature(lyr.GetLayerDefn())
@@ -207,8 +220,21 @@ def build_from_tables(collar, survey, intervals, out_path, epsg, source, dip_pos
             n_ok += 1
         ds.CommitTransaction()
         report["intervals"][lname] = (n_ok, len(rows))
+        ov = []
+        for hid, iv in placed.items():                  # intervals of one hole that overlap
+            iv.sort()
+            end, last = None, None
+            for a, b in iv:
+                if end is not None and a < end - 1e-6:
+                    ov.append((str(hid), last, (a, b)))
+                if end is None or b > end:
+                    end, last = b, (a, b)
+        if ov:
+            report["overlaps"][lname] = ov
+        if not skipped:
+            report["skipped"].pop(lname, None)
 
-    meta = ds.CreateLayer("q2t4_source", None, ogr.wkbNone)
+    meta = ds.CreateLayer(SOURCE_TABLE, None, ogr.wkbNone)
     for k in ("source", "built", "method"):
         meta.CreateField(ogr.FieldDefn(k, ogr.OFTString))
     f = ogr.Feature(meta.GetLayerDefn())

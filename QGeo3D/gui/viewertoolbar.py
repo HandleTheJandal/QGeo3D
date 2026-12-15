@@ -45,8 +45,9 @@ class ViewerToolbar:
         self._build()
         self._buildStatus()
         self._hookDrops()
-        self.hook.setWebToolbarVisible(False)
         self._buildMsgBar()
+        self._viewButtonsAction()
+        self.setViewButtons(self.viewButtonsOn())
         from .legendwin import was_open
         if was_open():                            # open last time: open again with the 3D window
             QTimer.singleShot(1500, lambda: self.aLegend.setChecked(True))
@@ -62,6 +63,47 @@ class ViewerToolbar:
             (a.toggled if checkable else a.triggered).connect(slot)
         self.tb.addAction(a)
         return a
+
+    # buttons in the view (Centre on QGIS, Plan, N E S W, Query, Orbit point) or on the toolbar
+    VB_KEY = "QGeo3D/viewButtons"
+
+    @classmethod
+    def viewButtonsOn(cls):
+        from qgis.PyQt.QtCore import QSettings
+        return str(QSettings().value(cls.VB_KEY, "true")).lower() in ("true", "1")
+
+    def setViewButtons(self, on):
+        """The buttons across the top of the 3D view (on), or their copies on the toolbar (off). Remembered."""
+        from qgis.PyQt.QtCore import QSettings
+        QSettings().setValue(self.VB_KEY, bool(on))
+        self.hook.setWebToolbarVisible(bool(on))
+        for a in getattr(self, "_inView", []):
+            a.setVisible(not on)
+        av = getattr(self, "aViewButtons", None)
+        if av is not None and av.isChecked() != bool(on):
+            av.blockSignals(True)
+            av.setChecked(bool(on))
+            av.blockSignals(False)
+
+    def _viewButtonsAction(self):
+        a = self.aViewButtons = QAction("Buttons in the 3D view", self.w)
+        a.setCheckable(True)
+        a.setChecked(self.viewButtonsOn())
+        a.setToolTip("Centre on QGIS, Plan / N E S W, Query and Orbit point as buttons across the top of the view "
+                     "(off: on the toolbar instead)")
+        a.toggled.connect(self.setViewButtons)
+        m = getattr(self.plugin, "q2tMenu", None)
+        if m is not None:
+            m.addSeparator()
+            m.addAction(a)
+        self.tb.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._connect(self.tb.customContextMenuRequested, self._tbMenu)
+
+    def _tbMenu(self, pos):
+        from qgis.PyQt.QtWidgets import QMenu
+        m = QMenu(self.tb)
+        m.addAction(self.aViewButtons)
+        m.exec(self.tb.mapToGlobal(pos))
 
     def _label(self, text):
         lab = QLabel(text)
@@ -79,14 +121,17 @@ class ViewerToolbar:
 
         # View
         self._label("VIEW")
-        self._act("plan", "Plan view", lambda: h.setView("plan"), tip="Plan view: looking down, north up")
+        self._inView = []                # the toolbar's copies of the in-view buttons (hidden while those show)
+        self._inView.append(self._act("plan", "Plan view", lambda: h.setView("plan"),
+                                      tip="Plan view: looking down, north up"))
         for k, name in (("N", "north"), ("E", "east"), ("S", "south"), ("W", "west")):
-            self._act("view" + k, f"Facing {name}", lambda _=False, k=k: h.setView(k),
-                      tip=f"Facing {name} (keeps the orbit point and zoom)")
+            self._inView.append(self._act("view" + k, f"Facing {name}", lambda _=False, k=k: h.setView(k),
+                                          tip=f"Facing {name} (keeps the orbit point and zoom)"))
         self._act("recentre", "Recentre", lambda: h.recentre(), tip="Fit wireframes and orbit around their centre")
-        self._act("/mActionPanToSelected.svg", "Centre on QGIS map", lambda: h.centreOnMap(),
-                  tip="Centre the 3D view on the area of the QGIS map (the view direction is kept)")
-        self._act("orbit", "Orbit point", h.startOrbitPick, tip="Click a surface to orbit around it")
+        self._inView.append(self._act("/mActionPanToSelected.svg", "Centre on QGIS", lambda: h.centreOnMap(),
+                                      tip="Centre the 3D view on the area of the QGIS map (the view direction is kept)"))
+        self._inView.append(self._act("orbit", "Orbit point", h.startOrbitPick,
+                                      tip="Click a surface in the 3D view to orbit around it (or double-click anywhere)"))
         # perspective / orthographic: Qgis2threejs' own camera switch, shown as one toggle (on = perspective)
         ui = getattr(self.w, "ui", None)
         qo, qp = getattr(ui, "actionOrthographic", None), getattr(ui, "actionPerspective", None)
@@ -267,9 +312,8 @@ class ViewerToolbar:
         self.aLogo = self._act("../icon", "QGeo 3D logo", h.setLogo, checkable=True,
                                tip="QGeo 3D logo at the bottom left of the view, opposite the X Y Z axes")
         self.aLogo.setChecked(getattr(h, "logoOn", True))
-        self.aLegend = self._act("layers", "Legend", self._legend, checkable=True,
-                                 tip="A small window with the styles of the layers shown in 3D (e.g. Cu and Au "
-                                     "intervals): a layer's legend goes when it is unticked")
+        self.aLegend = self._act("legend", "Legend", self._legend, checkable=True,
+                                 tip="Open legend window")
         db = QToolButton()
         db.setIcon(icon("grid"))
         db.setText("Display")
@@ -299,6 +343,7 @@ class ViewerToolbar:
             a.triggered.connect(lambda _c=False, v=v: h.setZoomSpeed(v))
         db.setMenu(dm)
         tb.addWidget(db)
+        tb.addAction(self.aLegend)           # the legend also as its own button, beside Display (on / off)
         self._displayMenu = dm
         tb.addSeparator()
 
@@ -318,6 +363,7 @@ class ViewerToolbar:
         m.addAction("Micromine file (.tridb wireframes / .STR strings / .DAT points, strings or block model / .DHDB)…",
                     d.openMicromineDialog)
         m.addAction("Open Mining Format (.omf) / Leapfrog mesh (.msh)…", d.openOmfDialog)
+        m.addAction("Other 3D files (.ts .pl .vs .vo / .stl .ply .off / .xyz / .dwg)…", d.openOtherDialog)
         m.addAction("Drillholes: active layer as snap targets", d.useDrillLayer)
         m.addAction("Drillholes: load Micromine database (.DHDB)…", d.loadDhdbDialog)
         m.addAction("Drillholes from CSV / Excel (collars, surveys, intervals)…", lambda: d.tableDrillholesDialog())
@@ -332,9 +378,7 @@ class ViewerToolbar:
         self.aExport = self._act("export", "Export…", lambda: d.exportDialog(),
                                  tip="Export a wireframe, block model or GeoPackage / QGIS layer as Micromine, "
                                      "Datamine, Surpac, DXF, OBJ, CSV, Leapfrog or OMF")
-        self._act("report", "Grade-tonnage report…", lambda: d.reportDialog(),
-                  tip="Tonnes, grade and metal by cut-off and resource category (blocks shown, all, inside "
-                      "wireframes or the section)")
+        # (the grade-tonnage report is on the block model's right-click menu and in the Blocks tab)
         self._act("pdf", "Section plot (PDF)…", d.sectionPlotDialog,
                   tip="The 3D view with title block and legend on a print layout, saved as PDF")
 
@@ -640,8 +684,8 @@ class ViewerToolbar:
                 self._dropSig.connect(self.w.fileDropped)
         except (RuntimeError, TypeError):
             pass
-        with contextlib.suppress(Exception):
-            self.hook.setWebToolbarVisible(True)
+        # (the in-view button bar is NOT switched back on here: this runs when the plugin reloads or the window is
+        #  re-dressed, after the new toolbar has hidden it - it then stayed on top of the view)
         for sig, slot in self._conns:
             try:
                 sig.disconnect(slot)

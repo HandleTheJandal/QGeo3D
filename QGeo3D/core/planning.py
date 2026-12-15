@@ -160,6 +160,106 @@ def rebuild(h, **changes):
     return n
 
 
+def az_dip(v):
+    """(azimuth, dip) of a direction vector (dip negative = down)."""
+    v = np.asarray(v, float)
+    az = math.degrees(math.atan2(v[0], v[1])) % 360.0
+    dip = math.degrees(math.atan2(v[2], math.hypot(v[0], v[1])))
+    return az, dip
+
+
+def _finish(n, h, mode):
+    n["hole_id"] = h.get("hole_id", "")
+    n["comment"] = h.get("comment", "")
+    for k in ("surf_kind", "surf_ref", "surf_name", "surf_value"):
+        if k in h:
+            n[k] = h[k]
+    n["mode"] = mode
+    return n
+
+
+def _rebuilt(h, collar, az, dip, length, lift, drift, per, target_depth):
+    """The hole from collar / azimuth / dip / length (with its lift and drift); a target-planned hole keeps its
+    target at target_depth down the new trace, the rest past it."""
+    length = max(float(length), 1e-3)
+    if h["mode"] == "target":
+        td = min(max(float(target_depth), 0.0), length)
+        d, p = trace(collar, az, dip, length, lift, drift, per)
+        t = position(d, p, td)
+        n = make_hole(collar, t, az, dip, length, td, lift, drift, per, mode="target", past=length - td)
+    else:
+        n = make_hole(collar, None, az, dip, length, None, lift, drift, per, mode="collar")
+    return _finish(n, h, h["mode"])
+
+
+def apply_values(h, **v):
+    """The hole with values typed in a table (its collar sheet): collar (x, y, z), azimuth, dip, length, lift,
+    drift, per, target (x, y, z), target_depth. The trace follows the collar, azimuth, dip and length; a new
+    target re-aims the hole from its collar straight at it (the distance past it kept)."""
+    c = [float(x) for x in v.get("collar", h["collar"])]
+    if "target" in v and not np.allclose(np.asarray(v["target"], float), np.asarray(h["target"], float), atol=1e-6):
+        t = np.asarray(v["target"], float)
+        dv = t - np.asarray(c)
+        L = float(np.linalg.norm(dv))
+        if L < 1e-6:
+            raise ValueError("The target is at the collar")
+        az, dip = az_dip(dv)
+        past = max(float(h.get("past", 0.0)), 0.0) if h["mode"] == "target" else 0.0
+        n = make_hole(c, t, az, dip, L + past, L, 0.0, 0.0, h["per"], mode="target", past=past)
+        return _finish(n, h, "target")
+    length = float(v.get("length", h["length"]))
+    td = float(v.get("target_depth", h["target_depth"]))
+    if "length" in v and "target_depth" not in v and h["mode"] == "target":
+        td = min(td, length)                       # the target stays where it is down the hole unless cut off
+    return _rebuilt(h, c, float(v.get("azimuth", h["azimuth"])), float(v.get("dip", h["dip"])), length,
+                    float(v.get("lift", h["lift"])), float(v.get("drift", h["drift"])), float(v.get("per", h["per"])),
+                    td)
+
+
+def apply_trace(h, pts, tol=1e-4):
+    """The hole after its line was edited (its vertices moved with the string tools). The whole line moved: the
+    hole moves with it (azimuth, dip, lift and drift kept). Only the collar moved: a target-planned hole is
+    re-aimed from there at its target (straight), a collar-planned hole keeps its end. Otherwise the hole runs
+    straight from the first vertex to the last; a target-planned hole keeps its target depth (on the new line).
+    Returns (hole, note) - note says when a curved hole was made straight."""
+    pts = np.asarray(pts, float).reshape(-1, 3)
+    if len(pts) < 2:
+        raise ValueError("A hole needs at least two points")
+    old = np.asarray(h["xyz"], float)
+    if len(pts) == len(old):
+        dl = pts - old
+        if np.allclose(dl, dl[0], atol=tol):
+            if np.allclose(dl[0], 0.0, atol=tol):
+                return h, ""
+            n = make_hole(np.asarray(h["collar"]) + dl[0],
+                          np.asarray(h["target"]) + dl[0] if h["mode"] == "target" else None,
+                          h["azimuth"], h["dip"], h["length"], h["target_depth"] if h["mode"] == "target" else None,
+                          h["lift"], h["drift"], h["per"], mode=h["mode"], past=h["past"])
+            return _finish(n, h, h["mode"]), ""
+    curved = bool(h["lift"] or h["drift"])
+    note = "made straight (its lift / drift set to 0)" if curved else ""
+    c, e = pts[0], pts[-1]
+    first_only = (len(pts) == len(old) and not np.allclose(pts[0], old[0], atol=tol)
+                  and np.allclose(pts[1:], old[1:], atol=tol))
+    if first_only and h["mode"] == "target":
+        t = np.asarray(h["target"], float)
+        dv = t - c
+        L = float(np.linalg.norm(dv))
+        if L < 1e-6:
+            raise ValueError("The collar is on the target")
+        az, dip = az_dip(dv)
+        n = make_hole(c, t, az, dip, L + h["past"], L, 0.0, 0.0, h["per"], mode="target", past=h["past"])
+        return _finish(n, h, "target"), note
+    if first_only:                                   # a collar-planned hole: its end stays
+        e = old[-1]
+    dv = e - c
+    L = float(np.linalg.norm(dv))
+    if L < 1e-6:
+        raise ValueError("The hole has no length")
+    az, dip = az_dip(dv)
+    return _rebuilt(h, c, az, dip, L, 0.0, 0.0, h["per"], h["target_depth"]), note
+
+
 def angle_to_plane(direction, normal):
     """Angle (degrees, 0-90) between a hole direction and a plane with the given normal (90 = square on)."""
     a = np.asarray(direction, float)

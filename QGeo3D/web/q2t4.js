@@ -3,7 +3,7 @@
 (function () {
 	"use strict";
 
-	var VERSION = "0.14.6";
+	var VERSION = "0.14.10";
 	if (window.Q2T4 && window.Q2T4.version === VERSION && typeof window.Q2T4.attach === "function") {
 		window.Q2T4.attach();
 		return;
@@ -235,8 +235,31 @@
 	};
 
 	// ------------------------------------------------------------ camera tools
+	// spelling: US words in feet projects (set from Python with the project's units; see core/spelling.py)
+	G.usSpell = G.usSpell || false;
+	var US_WORDS = {colour: "color", colours: "colors", coloured: "colored", centre: "center", centres: "centers",
+		centred: "centered", recentre: "recenter", metre: "meter", metres: "meters", grey: "gray", greyed: "grayed",
+		cancelled: "canceled", neighbour: "neighbor", neighbours: "neighbors", labelled: "labeled"};
+	var US_RX = new RegExp("\\b(" + Object.keys(US_WORDS).sort(function (a, b) { return b.length - a.length; })
+		.join("|") + ")\\b", "gi");
+	G.sp = function (t) {
+		if (!G.usSpell || typeof t !== "string") return t;
+		return t.replace(US_RX, function (w) {
+			var u = US_WORDS[w.toLowerCase()];
+			if (w === w.toUpperCase()) return u.toUpperCase();
+			return w.charAt(0) === w.charAt(0).toUpperCase() ? u.charAt(0).toUpperCase() + u.slice(1) : u;
+		});
+	};
+	G.setUsSpelling = function (on) {
+		G.usSpell = !!on;
+		var bar = document.getElementById("q2t4-toolbar");
+		if (bar) Array.prototype.forEach.call(bar.querySelectorAll("button"), function (b) {
+			if (b._uk === undefined) { b._uk = b.innerHTML; b._ukTitle = b.title; }
+			b.innerHTML = G.sp(b._uk); b.title = G.sp(b._ukTitle);
+		});
+	};
 	function status(msg, ms) {
-		if (window.pyObj && pyObj.showStatusMessage) pyObj.showStatusMessage(msg, ms || 0);
+		if (window.pyObj && pyObj.showStatusMessage) pyObj.showStatusMessage(G.sp(msg), ms || 0);
 	}
 
 	// Move target to `point`, translating the camera by the same amount
@@ -2425,12 +2448,9 @@
 			bar.appendChild(b);
 			return b;
 		}
-		btn("q2t4-recentre", "&#8982; Recentre",
-			"Fit wireframes (Shift: everything visible) and orbit around their centre",
-			function (e) { G.recentre(e.shiftKey); });
-		btn("q2t4-dig", "&#9998; String",
-			"Digitise a 3D string: click points (snaps to drillholes, strings, surfaces, section plane)",
-			function () { if (G.dig.active) G.stopDigitise(); else G.startDigitise(); });
+		btn("q2t4-centremap", "&#8982; Centre on QGIS",
+			"Centre the 3D view on the area of the QGIS map (the view direction is kept)",
+			function () { G.centreOnMap(false); });
 		var sep = document.createElement("span");
 		sep.style.marginRight = "6px";
 		bar.appendChild(sep);
@@ -2446,10 +2466,11 @@
 			"Query mode: click an object to see its attributes (e.g. Au ppm). Respects the section.",
 			function () { G.setQueryMode(!G.queryMode); });
 		btn("q2t4-orbit", "&#9678; Orbit point",
-			"Click a surface to make it the orbit point / screen centre (or double-click anywhere)",
+			"Click a surface in the 3D view to orbit around it (or double-click anywhere)",
 			function () { if (G.pickMode) G.cancelPick(); else G.startOrbitPick(); });
 
 		view.appendChild(bar);
+		if (G.usSpell) G.setUsSpelling(true);
 		G._updateToolbar();
 	};
 

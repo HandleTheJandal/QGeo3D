@@ -542,19 +542,29 @@ FORMATS = {
                   ("DXF 3DFACE (Vulcan, Leapfrog, Deswik, AutoCAD)", ".dxf", "dxf"),
                   ("Wavefront OBJ", ".obj", "obj"),
                   ("Leapfrog mesh (.msh)", ".msh", "lf_msh"),
-                  ("Open Mining Format 1.0 (.omf: Leapfrog, Maptek, Deswik)", ".omf", "omf")],
+                  ("Open Mining Format 1.0 (.omf: Leapfrog, Maptek, Deswik)", ".omf", "omf"),
+                  ("GOCAD TSurf (.ts)", ".ts", "gc_ts"),
+                  ("STL (.stl)", ".stl", "stl"),
+                  ("PLY (.ply)", ".ply", "ply"),
+                  ("OFF (.off)", ".off", "off"),
+                  ("DWG (.dwg, needs the free ODA File Converter)", ".dwg", "dwg")],
     "strings": [("Micromine string file (.STR)", ".STR", "mm_str"),
                 ("Datamine string file (.dm)", ".dm", "dm_str"),
                 ("Surpac string file (.str)", ".str", "sp_str"),
                 ("DXF 3D polylines", ".dxf", "dxf"),
                 ("CSV (one row per point)", ".csv", "csv"),
-                ("Open Mining Format 1.0 (.omf line set)", ".omf", "omf")],
+                ("Open Mining Format 1.0 (.omf line set)", ".omf", "omf"),
+                ("GOCAD PLine (.pl)", ".pl", "gc_pl"),
+                ("DWG 3D polylines (.dwg, needs the free ODA File Converter)", ".dwg", "dwg")],
     "points": [("Micromine data file (.DAT)", ".DAT", "mm_pts"),
                ("Datamine points (.dm)", ".dm", "dm_pts"),
                ("Surpac string file (.str, one point per record)", ".str", "sp_pts"),
                ("DXF points", ".dxf", "dxf"),
                ("CSV", ".csv", "csv"),
-               ("Open Mining Format 1.0 (.omf point set)", ".omf", "omf")],
+               ("Open Mining Format 1.0 (.omf point set)", ".omf", "omf"),
+               ("GOCAD VSet (.vs)", ".vs", "gc_vs"),
+               ("XYZ text (.xyz)", ".xyz", "xyz"),
+               ("DWG points (.dwg, needs the free ODA File Converter)", ".dwg", "dwg")],
     "blocks": [("Micromine block model (.DAT)", ".DAT", "mm_bm"),
                ("Datamine block model (.dm)", ".dm", "dm_bm"),
                ("Leapfrog block model CSV (embedded header; X Y Z dX dY dZ)", ".csv", "lf_csv"),
@@ -567,6 +577,8 @@ def export(kind, fmt, path, data, fields=(), name="export"):
     """Write `data` of `kind` as format key `fmt`. Returns a short description of what was written."""
     if fmt in ("omf", "lf_msh", "lf_csv"):
         return _export_open(kind, fmt, path, data, fields, name)
+    if fmt in ("gc_ts", "stl", "ply", "off", "gc_pl", "gc_vs", "xyz", "dwg"):
+        return _export_more(kind, fmt, path, data, fields, name)
     if kind == "wireframe":
         meshes = data if isinstance(data, (list, tuple)) else [data]
         if fmt == "tridb":
@@ -646,6 +658,39 @@ def export(kind, fmt, path, data, fields=(), name="export"):
             csv_write(path, ["XC", "YC", "ZC", "XINC", "YINC", "ZINC"] + names,
                       [list(p) + list(s) + [r.get(n) for n in names] for p, s, r in zip(xyz, size, rows)])
             return f"{len(xyz):,} blocks -> {path}"
+    raise ValueError(f"Can't write {kind} as {fmt}")
+
+
+def _export_more(kind, fmt, path, data, fields, name):
+    """GOCAD (.ts .pl .vs), STL / PLY / OFF, XYZ text and DWG (written as DXF, converted with the ODA File
+    Converter)."""
+    _guard(path)
+    from . import asciiformats as AF
+    if fmt == "dwg":
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="qgeo3d_dwg_")
+        dxf = os.path.join(tmp, os.path.splitext(os.path.basename(path))[0] + ".dxf")
+        try:
+            if kind == "wireframe":
+                dxf_write(dxf, meshes=data if isinstance(data, (list, tuple)) else [data])
+            elif kind == "strings":
+                dxf_write(dxf, strings=data, layer=name)
+            elif kind == "points":
+                dxf_write(dxf, points=np.asarray(data[0], float), layer=name)
+            else:
+                raise ValueError(f"Can't write {kind} as DWG")
+            AF.dxf_to_dwg(dxf, path)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return path
+    if kind == "wireframe" and fmt in ("gc_ts", "stl", "ply", "off"):
+        return AF.export_meshes(fmt, path, list(data) if isinstance(data, (list, tuple)) else [data])
+    if kind == "strings" and fmt == "gc_pl":
+        return AF.export_strings(path, data, name)
+    if kind == "points" and fmt in ("gc_vs", "xyz"):
+        xyz, rows = data
+        return AF.export_points(fmt, path, np.asarray(xyz, float), fields, rows, name)
     raise ValueError(f"Can't write {kind} as {fmt}")
 
 

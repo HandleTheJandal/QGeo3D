@@ -141,6 +141,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self._tonnageUi()
         QgsProject.instance().readProject.connect(lambda *_a: QTimer.singleShot(0, self._tonnageUi))
         QgsProject.instance().cleared.connect(lambda: QTimer.singleShot(0, self._tonnageUi))
+        QgsProject.instance().writeProject.connect(self._relativeFilePaths)
         self._hookToolAvailability()
 
         # JS -> Python events (finished strings, mode changes) are polled
@@ -191,6 +192,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 ("Datamine file (.dm)…", None, self.openDatamineDialog),
                 ("Surpac file (.str / .dtm / .mdl)…", None, self.openSurpacDialog),
                 ("Leapfrog / OMF (.omf)…", None, getattr(self, "openOmfDialog", None)),
+                ("Other 3D files (.ts .pl .vs .vo / .stl .ply .off / .xyz / .dwg)…", None, self.openOtherDialog),
                 (None, None, None),
                 ("Block model (.DAT / .dm / .bmf / .mdl)…", "blocks", self.loadBlockModelDialog),
                 ("Block model from GeoPackage…", "/mIconGeoPackage.svg", lambda: self.loadBlockModelGpkgDialog()),
@@ -1110,6 +1112,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 label = f"Micromine strings: {name[3:]}"
             elif name.startswith("mmpts:"):
                 label = f"Micromine points: {name[6:]}"
+            elif name.startswith("omf:") and name.count(":") >= 2:
+                _f, _e = name[4:].split(":", 1)          # an object of a file holding several: "file — object"
+                label = f"{_f} — {_e}"
             elif name.startswith("cloud:"):
                 ci = getattr(self, "_clouds", {}).get(name, {})
                 cnt = (f"{ci['shown']:,} of {ci['total']:,} points" if ci.get("shown", 0) < ci.get("total", 0)
@@ -1567,7 +1572,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 self.clearDrill(key[6:])
             elif key == "blocksec":
                 self.cbBmDisplay.setCurrentIndex(0)
-            elif str(key).startswith(("surpac:", "mm:", "mmpts:", "csv:", "cloud:")):
+            elif str(key).startswith(("surpac:", "mm:", "mmpts:", "csv:", "cloud:", "omf:")):
                 self.hook.setOverlay(key, None)
                 getattr(self, "_clouds", {}).pop(key, None)
             elif key == "strings":
@@ -2122,17 +2127,25 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         return n
 
     # ------------------------------------------------------------ Micromine
-    MM_FILTER = ("Micromine (*.tridb *.TRIDB *.STR *.str *.DAT *.dat *.DHDB *.dhdb);;Wireframes (*.tridb *.TRIDB);;"
+    MM_FILTER = ("Micromine (*.tridb *.TRIDB *.STR *.str *.DAT *.dat *.DHDB *.dhdb);;"
+                 "Wireframes (*.tridb *.TRIDB *pt.dat *pt.DAT *tr.dat *tr.DAT);;"
                  "Strings (*.STR *.str);;Data files: points / strings / block model (*.DAT *.dat);;"
                  "Drillhole database (*.DHDB *.dhdb)")
 
     def openMicromineDialog(self):
         from qgis.PyQt.QtCore import QSettings
         start = QSettings().value("/QGeo3D/lastMmDir", "")
-        path, _ = QFileDialog.getOpenFileName(self, "Open Micromine file", start, self.MM_FILTER)
-        if path:
-            QSettings().setValue("/QGeo3D/lastMmDir", os.path.dirname(path))
-            self.openMicromine(path)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open Micromine files", start, self.MM_FILTER)
+        if not paths:
+            return
+        QSettings().setValue("/QGeo3D/lastMmDir", os.path.dirname(paths[0]))
+        from ..core import micromine as mm
+        wf = [p for p in paths if p.lower().endswith(".dat") and mm.is_mesh_dat(p)]
+        if wf:                                   # wireframe .DAT pairs: opened together, asked once
+            self.openMmWireframes(wf)
+        for p in paths:
+            if p not in wf:
+                self.openMicromine(p)
 
     def openMicromine(self, path):
         """Route a Micromine file: .tridb wireframes, .DHDB drillholes, .STR/.DAT by their fields
@@ -2148,6 +2161,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         except Exception as e:
             self.plugin._msg(f"Could not read {os.path.basename(path)}: {e}", Qgis.MessageLevel.Critical, 10)
             return None
+        if k == "wireframe":
+            return self.openMmWireframes([path])
         if k == "blockmodel":
             return self.loadBlockModel(path)
         if k == "strings":
@@ -2161,6 +2176,90 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self.plugin._msg(f"{os.path.basename(path)} has no east / north fields, so there is nothing to place in 3D.",
                          Qgis.MessageLevel.Warning, 10)
         return None
+
+    def openMmWireframes(self, paths, crs=None):
+        """Wireframes written as points + triangles .DAT pairs (either half of each pair given; both halves
+        given open it once). Several pairs: ticked in a list, then one coordinate system and one import
+        question for all of them."""
+        from qgis.PyQt.QtWidgets import QMessageBox
+        from ..core import micromine as mm
+        from ..core.crs import transform_xyz
+        from .pickdialog import pick_items
+        infos, seen = [], set()
+        for p in paths:
+            try:
+                i = mm.mesh_dat_info(p)
+            except Exception as e:
+                self.plugin._msg(f"Could not open {os.path.basename(p)}: {e}", Qgis.MessageLevel.Warning, 10)
+                continue
+            key = os.path.normcase(os.path.abspath(i["pt"]))
+            if key not in seen:
+                seen.add(key)
+                infos.append(i)
+        if not infos:
+            return None
+        infos.sort(key=lambda i: i["name"].lower())
+        if len(infos) > 1:
+            rows = [(f"{i['name']}  ·  {i['triangles']:,} tri", i["triangles"] <= 500000,
+                     f"{i['points']:,} points\n{os.path.basename(i['pt'])}\n{os.path.basename(i['tr'])}")
+                    for i in infos]
+            sel = pick_items(self, "Open wireframes",
+                             f"{len(infos)} wireframes (points + triangles .DAT pairs). Tick the ones to open "
+                             "(large surfaces are unticked: over 500,000 triangles is slow in the 3D view).", rows)
+            if not sel:
+                return None
+            infos = [infos[k] for k in sel]
+        big = sum(i["triangles"] for i in infos)
+        if big > 3000000 and QMessageBox.question(
+                self, "Large wireframes", f"{big:,} triangles in total. The 3D view may become slow or run out of "
+                "memory. Open anyway?") != QMessageBox.StandardButton.Yes:
+            return None
+        meshes = []
+        for i in infos:
+            self.plugin.busy.start(f"Reading {i['name']} ({i['triangles']:,} triangles)")
+            try:
+                m, info = mm.read_mesh_dat(i["pt"])
+                if info.get("dropped"):
+                    m.warnings.append(f"{info['dropped']} triangle(s) referenced missing points and were dropped")
+                meshes.append((m, i["pt"]))
+            except Exception as e:
+                self.plugin._msg(f"Could not read {i['name']}: {e}", Qgis.MessageLevel.Critical, 10)
+            finally:
+                self.plugin.busy.stop(sys.exc_info()[0] is None)
+        if not meshes:
+            return None
+        by_hand = crs is None and not getattr(self, "_reloading", False)
+        if crs is None:
+            from .crsdialog import ask_source_crs
+            import numpy as np
+            crs = ask_source_crs(self, meshes[0][1], np.vstack([m.vertices[::max(1, len(m.vertices) // 20000)]
+                                                                 for m, _p in meshes]))
+            if crs is None:
+                return None
+        keep = "readonly"
+        if by_hand:                              # the one import question, once for all of them
+            what = meshes[0][0].name if len(meshes) == 1 else f"{len(meshes)} wireframes"
+            keep = self._storageChoice(what, meshes[0][1], folder=False)
+            if keep is None:
+                return None
+        out = []
+        prj = self.projectCrs()
+        for m, ptp in meshes:
+            m.src_vertices = m.vertices.copy()
+            m.src_crs = crs
+            m.vertices = transform_xyz(m.src_vertices, crs, prj)
+            res = self.plugin.addMesh(m)
+            if res:
+                self.registerImport(res[0], "mesh", ptp, crs)
+                out.append(res)
+        if out and keep != "readonly":
+            mids = [r[0] for r in out]
+            tgt = keep[1] if keep[0] == "add" else None
+            QTimer.singleShot(0, lambda: self.meshesToGpkg(mids, tgt))
+        if out:
+            self.plugin._msg(f"{len(out)} wireframe(s) opened: " + ", ".join(m.name for m, _p in meshes[:4])
+                             + (" …" if len(meshes) > 4 else ""), Qgis.MessageLevel.Success, 8)
+        return out
 
     def loadTridb(self, path, crs=None, names=None, reload=False):
         """Wireframes from a Micromine .tridb (ticked in a list when the file holds more than one).
@@ -2744,9 +2843,16 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         from qgis.PyQt.QtGui import QCursor
         from qgis.PyQt.QtWidgets import QMenu
         tables = [p for p in paths if ext(p) in TABLES]
+        from ..core import micromine as _mm
+        mmwf = [p for p in paths if ext(p) == ".dat" and _mm.is_mesh_dat(p)]   # wireframe pt + tr pairs
+        if mmwf:
+            try:
+                self.openMmWireframes(mmwf)
+            except Exception as ex:
+                self.plugin._msg(f"Could not open the wireframes: {ex}", Qgis.MessageLevel.Critical, 10)
         for p in paths:
             e = ext(p)
-            if e in TABLES:
+            if e in TABLES or p in mmwf:
                 continue
             try:
                 if e == ".tridb":
@@ -2779,8 +2885,18 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                     else:
                         self.plugin._msg(f"{os.path.basename(p)}: no UBC mesh (.msh) beside it.",
                                          Qgis.MessageLevel.Warning, 8)
-                elif e in (".dtm", ".dxf", ".obj"):
+                elif e == ".dxf":
+                    self.openCad(p)
+                elif e in (".dtm", ".obj"):
                     self.plugin.addFile(p)
+                elif e in (".ts", ".pl", ".vs", ".vo", ".so", ".stl", ".ply", ".off", ".xyz", ".pts"):
+                    self.openOmf(p)                      # surfaces / lines / points / voxets, picked from a list
+                elif e == ".dwg":
+                    self.openDwg(p)
+                elif e == ".asc":
+                    lyr = self.plugin.iface.addRasterLayer(p, os.path.splitext(os.path.basename(p))[0])
+                    if not (lyr and lyr.isValid()):
+                        self.plugin._msg(f"{os.path.basename(p)}: not a grid QGIS can read.", Qgis.MessageLevel.Warning, 8)
                 elif e == ".grd":
                     self.loadGrid(p)
                 elif e == ".gdb":
@@ -2798,6 +2914,49 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 self.tableDrillholesDialog(tables)
             elif a is not None and a is aB:
                 self.tableBlocksDialog(tables[0])
+
+    OTHER_FILTER = ("3D files (*.ts *.pl *.vs *.vo *.so *.stl *.ply *.off *.xyz *.pts *.dwg *.TS *.PL *.VS *.VO *.STL *.PLY "
+                    "*.OFF *.XYZ *.DWG);;Surfaces, lines, points, voxets (*.ts *.pl *.vs *.vo *.so);;"
+                    "Meshes (*.stl *.ply *.off);;Points (*.xyz *.pts);;Drawings (*.dwg);;All files (*)")
+
+    def openOtherDialog(self):
+        from qgis.PyQt.QtCore import QSettings
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open 3D files", QSettings().value("/QGeo3D/otherDir", ""),
+                                                self.OTHER_FILTER)
+        if paths:
+            QSettings().setValue("/QGeo3D/otherDir", os.path.dirname(paths[0]))
+            self.openDropped(paths)
+
+    def openDwg(self, path, crs=None):
+        """A .dwg drawing: converted to DXF with the free ODA File Converter (in a temporary folder), then read as
+        any DXF. The import keeps the .dwg as its source, so a CRS change converts it again."""
+        import hashlib
+        import tempfile
+        from ..core.asciiformats import dwg_to_dxf
+        from .odaprompt import ensure
+        if ensure(self) is None:
+            return None
+        work = os.path.join(tempfile.gettempdir(), "qgeo3d_dwg",
+                            hashlib.md5(os.path.abspath(path).encode("utf-8"), usedforsecurity=False).hexdigest()[:12])
+        os.makedirs(work, exist_ok=True)
+        with self.plugin.busy(f"Converting {os.path.basename(path)} to DXF"):
+            dxf = dwg_to_dxf(path, work)
+        return self.openCad(dxf, crs)
+
+    PLACEABLE = (".omf", ".dxf", ".ts", ".pl", ".vs", ".vo", ".so", ".stl", ".ply", ".off", ".xyz", ".pts")
+
+    def _placeable(self, path):
+        """Files opened through the object list, whose placement (local-grid tie, drape) can be set."""
+        return bool(path) and str(path).lower().endswith(self.PLACEABLE)
+
+    def openCad(self, path, crs=None):
+        """A DXF (or a DWG converted to one): faces as wireframes, 3D polylines as lines and points as points, one
+        object a CAD layer, picked from a list when there are several. Only faces: opened as a wireframe as before."""
+        from ..core.asciiformats import dxf_has_vectors
+        from . import placement
+        if dxf_has_vectors(path) or placement.get(path):
+            return self.openOmf(path, crs)
+        return self.plugin.addFile(path, crs)
 
     # -------------------------------------------------------------- export
     def exportDialog(self, preselect=None):
@@ -2941,7 +3100,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         snap = None
         for i in range(ds.GetLayerCount()):
             ln = ds.GetLayerByIndex(i).GetName()
-            if ln == "q2t4_source":
+            if ln in ("qgeo3d_source", "q2t4_source"):
                 continue
             lyr = open_gpkg_layer(out, ln, ln)
             if lyr.isValid():
@@ -2961,23 +3120,100 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         if rep["no_survey"]:
             msg += f"; {len(rep['no_survey'])} hole(s) without survey or collar azimuth/dip (collar only)"
         self.plugin._msg(msg + f" -> {out}", Qgis.MessageLevel.Success, 10)
+        self._drillProblems(rep, name)
         return rep
+
+    @staticmethod
+    def drillProblemsText(rep):
+        """What an import found wrong in the tables, one line each ('' if nothing)."""
+        lines = []
+        if rep.get("no_survey"):
+            lines.append(f"Holes with no survey and no collar azimuth / dip (a collar, no trace): "
+                         f"{', '.join(map(str, rep['no_survey']))}")
+        for t, ov in (rep.get("overlaps") or {}).items():
+            lines.append(f"\n{t}: {len(ov)} overlapping interval(s)")
+            for hid, a, b in ov[:500]:
+                lines.append(f"   {hid}: {a[0]:g}-{a[1]:g} overlaps {b[0]:g}-{b[1]:g}")
+            if len(ov) > 500:
+                lines.append(f"   … and {len(ov) - 500} more")
+        for t, sk in (rep.get("skipped") or {}).items():
+            lines.append(f"\n{t}: {len(sk)} interval(s) left out")
+            whole = {}                                    # a hole missing or without a trace: one line for it
+            for hid, a, b, why in sk:
+                if why in ("not in the collar table", "no trace (no survey)"):
+                    whole.setdefault((hid, why), []).append((a, b))
+            for (hid, why), iv in list(whole.items())[:500]:
+                lo = min((x for x, _y in iv if x is not None), default=None)
+                hi = max((y for _x, y in iv if y is not None), default=None)
+                lines.append(f"   {hid}: {len(iv)} interval(s) {lo:g}-{hi:g} - {why}" if lo is not None and
+                             hi is not None else f"   {hid}: {len(iv)} interval(s) - {why}")
+            rest = [x for x in sk if x[3] not in ("not in the collar table", "no trace (no survey)")]
+            for hid, a, b, why in rest[:500]:
+                lines.append(f"   {hid}: {a if a is not None else '?'}-{b if b is not None else '?'} - {why}")
+            if len(rest) > 500:
+                lines.append(f"   … and {len(rest) - 500} more")
+        return "\n".join(lines).strip()
+
+    def _drillProblems(self, rep, name):
+        """Problems in the drillhole tables: a warning with Show (the list, to copy) - or leave it and carry on."""
+        txt = self.drillProblemsText(rep)
+        if not txt:
+            return
+        n_ov = sum(len(v) for v in (rep.get("overlaps") or {}).values())
+        n_sk = sum(len(v) for v in (rep.get("skipped") or {}).values())
+        bits = ([f"{n_ov} overlapping interval(s)"] if n_ov else []) + \
+            ([f"{n_sk} interval(s) left out"] if n_sk else []) + \
+            ([f"{len(rep['no_survey'])} hole(s) without a trace"] if rep.get("no_survey") else [])
+        self._lastDrillProblems = (name, txt)
+        log(f"{name}: problems in the tables\n{txt}")
+        from qgis.PyQt.QtWidgets import QPushButton
+        bar = self.iface.messageBar()
+        w = bar.createMessage("QGeo 3D", f"{name}: {', '.join(bits)} - the drillholes are loaded; Show lists them "
+                                         "(or close this to ignore it)")
+        b = QPushButton("Show")
+        b.clicked.connect(lambda _c=False, n=name, t=txt: self.showDrillProblems(n, t))
+        w.layout().addWidget(b)
+        bar.pushWidget(w, Qgis.MessageLevel.Warning, 0)
+
+    def showDrillProblems(self, name=None, txt=None):
+        from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QVBoxLayout
+        if txt is None:
+            name, txt = getattr(self, "_lastDrillProblems", (None, None))
+            if not txt:
+                return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Drillhole tables - {name}")
+        v = QVBoxLayout(dlg)
+        ed = QPlainTextEdit(txt)
+        ed.setReadOnly(True)
+        v.addWidget(ed)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+        dlg.resize(620, 420)
+        dlg.exec()
+
+    def _tableBlockModel(self, cfg):
+        """A BlockModel from a CSV / Excel table spec (it remembers the spec, so a project can read it again)."""
+        from ..core.blockmodel import BlockModel
+        t = self._readSpec(cfg)
+        bm = BlockModel.from_table(t["fields"], t["rows"], cfg["cols"], cfg["name"], cfg["path"])
+        hdr = cfg.get("lf_header") or {}
+        if hdr.get("azimuth"):                  # Leapfrog-style rotated model: world centroids -> model
+            from ..core.leapfrog import place
+            pl = place(bm.xyz, bm.size[0] if len(bm.size) else [1, 1, 1], hdr)
+            if pl is not None:
+                bm.xyz, R, o, note = pl
+                bm.rot, bm.origin, bm.rotated = R, o, True
+                bm.notes.append(note)
+        bm.table_cfg = {k: v for k, v in cfg.items() if k in ("path", "sheet", "header", "cols", "name", "lf_header")}
+        return bm
 
     def loadTableBlocks(self, cfg, crs=None):
         """Block model from CSV / Excel (centres + sizes or fixed sizes) -> same path as other models."""
-        from ..core.blockmodel import BlockModel
         self.plugin.busy.start("Reading block model")
         try:
-            t = self._readSpec(cfg)
-            bm = BlockModel.from_table(t["fields"], t["rows"], cfg["cols"], cfg["name"], cfg["path"])
-            hdr = cfg.get("lf_header") or {}
-            if hdr.get("azimuth"):                  # Leapfrog-style rotated model: world centroids -> model
-                from ..core.leapfrog import place
-                pl = place(bm.xyz, bm.size[0] if len(bm.size) else [1, 1, 1], hdr)
-                if pl is not None:
-                    bm.xyz, R, o, note = pl
-                    bm.rot, bm.origin, bm.rotated = R, o, True
-                    bm.notes.append(note)
+            bm = self._tableBlockModel(cfg)
         except Exception as e:
             self.plugin._msg(f"Could not read block model table: {e}", Qgis.MessageLevel.Critical, 10)
             return None
@@ -3034,7 +3270,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         first_interval = traces_lyr = None
         for i in range(ds.GetLayerCount()):
             ln = ds.GetLayerByIndex(i).GetName()
-            if ln == "q2t4_source":
+            if ln in ("qgeo3d_source", "q2t4_source"):
                 continue
             lyr = open_gpkg_layer(out, ln, ln)
             if lyr.isValid():
@@ -3060,6 +3296,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                              Qgis.MessageLevel.Warning, 15)
         else:
             self.plugin._msg(f"{rep['holes']} holes desurveyed into {out}", Qgis.MessageLevel.Success, 8)
+        self._drillProblems(rep, name)
         return rep
 
     # ------------------------------------------- where import GeoPackages go
@@ -3522,7 +3759,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             return any(self._activeKey(ml) == "store" and not lock.is_locked(ml)
                        for ml in QgsProject.instance().mapLayers().values() if isinstance(ml, QgsVectorLayer))
         ml = QgsProject.instance().mapLayer(key) if key else None
-        return ml is not None and not lock.is_locked(ml)
+        return ml is not None and not lock.is_locked(ml) and not lock.is_drillholes(ml)   # (never real drillholes)
 
     def setActiveEdit(self, key, quiet=False):
         """Make `key` ('store', a layer id or None) the active layer: what the edit tools change."""
@@ -3834,6 +4071,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             w = self.hook.window() if getattr(self, "hook", None) is not None else None
             if w is not None:
                 respell(w)
+            from ..core.spelling import american
+            self.hook.js(f"window.Q2T4 && Q2T4.setUsSpelling && Q2T4.setUsSpelling({'true' if american() else 'false'})")
         except Exception as e:
             log(f"Spelling: {e}")
 
@@ -5177,11 +5416,40 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             return
         prj = QgsProject.instance()
         cur, _ok = prj.readEntry(*self.STRINGS_KEY, "")
+        cur = self._projectPath(cur)
         if os.path.normcase(os.path.abspath(cur or "")) != os.path.normcase(os.path.abspath(path)):
             was = prj.isDirty()
             prj.writeEntry(*self.STRINGS_KEY, os.path.abspath(path))
             if not was and not changed_by_user:
                 prj.setDirty(False)
+
+    @staticmethod
+    def _projectPath(rec):
+        """A file path recorded in the project: relative to the project file (as QGIS stores its layers), or
+        absolute."""
+        if not rec:
+            return rec
+        try:
+            return QgsProject.instance().pathResolver().readPath(rec) or rec
+        except Exception:
+            return rec
+
+    def _relativeFilePaths(self, *_a):
+        """As the project is written: the strings and planned-holes GeoPackages recorded relative to the project
+        file (when QGIS stores paths that way), so a project copied or moved with its files still finds them."""
+        prj = QgsProject.instance()
+        from .planning import PROJ_KEY
+        for key in (self.STRINGS_KEY, PROJ_KEY):
+            rec, ok = prj.readEntry(*key, "")
+            if not ok or not rec:
+                continue
+            full = os.path.abspath(self._projectPath(rec))
+            try:
+                rel = prj.pathResolver().writePath(full) or full
+            except Exception:
+                rel = full
+            if rel != rec:
+                prj.writeEntry(*key, rel)
 
     def defaultGpkg(self):
         """The strings GeoPackage the project uses (recorded in it), if it is still there; else
@@ -5189,6 +5457,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         the work folder (kept, so its strings and wireframes stay in use), or the project is unsaved or in a
         protected folder (work folder)."""
         rec, _ok = QgsProject.instance().readEntry(*self.STRINGS_KEY, "")
+        rec = self._projectPath(rec)
         if rec and os.path.exists(rec):
             return rec
         if rec and getattr(self, "_toldMissingStore", None) != rec:   # (said once: this is asked often)
@@ -5369,6 +5638,11 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                                     "triMode", "triangle", "linkPick", "linkUndo", "capPick", "capUndo", "renameSelected", "undo", "redo", "editTool", "stringMoved",
                                     "trianglesDelete", "trianglesSelected", "objectDelete"):
                 self._toolEvent(ev)
+            elif ev.get("type") in ("planPick", "planMode") and ev.get("what") == "tie":
+                if getattr(self, "_tieDlg", None) is not None:
+                    with contextlib.suppress(RuntimeError):
+                        self._tieDlg.onEvent(ev)
+                continue
             elif ev.get("type") in ("planPick", "planMode"):
                 if getattr(self, "planner", None) is not None:
                     self.planner.onEvent(ev)
@@ -6522,6 +6796,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             m.addAction("Zoom to", lambda: self.treeActivated(nid))
             a = m.addAction("Open path", lambda: self.revealPath(path))
             a.setToolTip(path)
+            if self._placeable(path):
+                from . import placement
+                placement.add_menu(self, m, path)
             m.addSeparator()
             self._addRemoveMenu(m, nid)
             return m
@@ -6622,6 +6899,13 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         elif kind == "mesh" and key in self.hook.blockModels:
             m.addAction("Block display, colour and filter…", lambda: self.showTab("Blocks"))
 
+            def report():
+                self.setCurrentBm(key)
+                self.reportDialog()
+            a = m.addAction(_pw.icon("report"), "Grade-tonnage report…", report)
+            a.setToolTip("Tonnes, grade and metal by cut-off and resource category (blocks shown, all, inside "
+                         "wireframes or the section)")
+
             def save_bm(add=False):
                 self.setCurrentBm(key)
                 self.saveBlocksGpkg(add_to=self._pickGpkgToAddTo("Add the block model to a GeoPackage") if add
@@ -6678,6 +6962,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 self.changeCrs()
             a = m.addAction(f"Coordinate system ({info['crs'].authid() or 'custom'})…", crs)
             a.setToolTip("Change it if it was set wrong on import")
+        if info and self._placeable(info.get("path")):
+            from . import placement
+            placement.add_menu(self, m, info["path"])
         path = self.itemPath(kind, key)
         if path and path.lower().endswith(".gpkg") and os.path.exists(path):
             a = m.addAction("GeoPackage tables…", lambda: self.gpkgTablesDialog(path))
@@ -7591,6 +7878,14 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 return True, ("Moves the wireframe into QGIS: saved in a GeoPackage you choose (its own folder "
                               "offered first) and added as a QGIS layer, drawn in 3D and ticked on and off from its "
                               "row in the 3D layer list. The copy in QGeo 3D objects is taken out")
+            if kind == "overlay" and key == "planned":
+                pl = getattr(self, "planner", None)
+                if pl is None or not pl.path or not pl._hasTable(pl.path):
+                    return False, "Not saved yet - plan a hole first"
+                if pl._readers():
+                    return False, "Already in QGIS: the planned_holes table of " + pl.path
+                return True, ("The planned holes table as a QGIS line layer (nothing is copied): edit it there, or "
+                              "with its pencil on change the holes with the string edit tools - the holes follow")
             if (kind == "overlay" and key == "strings") or kind == "strings":
                 if not self.store.path:
                     return False, "No strings file yet"
@@ -7631,10 +7926,14 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 return self._ownWfToQgis()
             if kind == "mesh" and key in self.hook.meshes:
                 return self._meshToQgis(key)
+            if kind == "overlay" and key == "planned":
+                return self.planner.loadIntoQgis()
             if (kind == "overlay" and key == "strings") or kind == "strings":
                 from ..core.crs import open_gpkg_layer
                 lyr = open_gpkg_layer(self.store.path, "strings", "QGeo 3D strings")
-                return self._addToQgisGroup([lyr], "From QGeo 3D", key, hide3d=True)
+                res = self._addToQgisGroup([lyr], "From QGeo 3D", key, hide3d=True)
+                QTimer.singleShot(0, self._pushStrings)     # drawn with its QGIS style now (and style changes follow)
+                return res
             if str(key).startswith("cloud:"):
                 from qgis.core import QgsPointCloudLayer
                 path = self.itemPath(kind, key)
@@ -7864,6 +8163,13 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             a = m.addAction("Draw with QGeo 3D (as a wireframe)", lambda: self.drawPolyLayerWithQGeo(lid))
             a.setToolTip("Plates and other polygons with Z drawn by QGeo 3D as a wireframe; its copy in the 3D "
                          "layer list is hidden")
+        ml = QgsProject.instance().mapLayer(lid)
+        if isinstance(ml, QgsVectorLayer) and ml.geometryType() in (Qgis.GeometryType.Point, Qgis.GeometryType.Line,
+                                                                   Qgis.GeometryType.Polygon):
+            from . import saveheights
+            a = m.addAction("Save RL from a surface…", lambda: saveheights.open_dialog(self, lid))
+            a.setToolTip("Write the heights this layer is draped on (a DEM or a wireframe) to an RL field and the "
+                         "geometry's Z - into the layer, or a new GeoPackage")
         gp = self.gpkgOfLayer(QgsProject.instance().mapLayer(lid))
         if gp:
             a = m.addAction("GeoPackage tables…", lambda: self.gpkgTablesDialog(gp))
@@ -7885,6 +8191,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         try:
             if (kind == "overlay" and key == "strings") or kind == "strings":
                 return self.store.path or ""
+            if kind == "overlay" and key == "planned":
+                return getattr(getattr(self, "planner", None), "path", None) or ""
             if kind == "mesh" and str(key).startswith("built"):
                 return self.wireframeGpkg() or ""
             imp = getattr(self, "imports", {}).get(key)
@@ -8954,6 +9262,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         """The project has been read: its own strings GeoPackage (recorded in it) is opened, with its saved
         wireframes - replacing a default one opened meanwhile."""
         rec, _ok = QgsProject.instance().readEntry(*self.STRINGS_KEY, "")
+        rec = self._projectPath(rec)
         if not rec:
             return
         if not os.path.exists(rec):

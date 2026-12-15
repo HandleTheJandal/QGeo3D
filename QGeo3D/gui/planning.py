@@ -12,6 +12,10 @@ Holes are kept in a GeoPackage table 'planned_holes' (3D lines with the hole's v
 GeoPackage of its own, or the strings GeoPackage. They are drawn in 3D, listed with the spacing to the nearest
 other hole (imported drillholes and the other planned holes), and export as a collar sheet and, if wanted, a
 down-hole survey table (CSV).
+
+The collar sheet can be edited where it shows: the panel's list (name, collar, azimuth, dip, length) or the table
+loaded into QGIS (any of its values; File ▸ Refresh reads it again). Loaded into QGIS with its pencil on, the
+holes can also be changed with the string edit tools - moved, or their collar or end moved - and the table follows.
 """
 
 import datetime
@@ -65,6 +69,9 @@ class Planner(QObject):
         self.dock = dock
         self.holes = []
         self.path = None
+        self._syncing = False        # while the planner writes into a QGIS layer's edit buffer
+        self._wired = {}             # layer id -> {fid: hole_id} of QGIS layers reading the table
+        self._pend = {}              # (layer id, fid) -> 'geom' | 'attr': edits waiting to be applied
         self.spacing = {}            # hole_id -> (nearest name, at-target distance, closest name, distance, depth)
         self._meshSurf = {}
         self._loading = False
@@ -82,6 +89,9 @@ class Planner(QObject):
         m.addAction("Use the strings GeoPackage", self.useStringsFile)
         m.addSeparator()
         self.aLoadQ = m.addAction("Load into QGIS", self.loadIntoQgis)
+        self.aRefresh = m.addAction("Refresh from the table", self.refreshFromTable)
+        self.aRefresh.setToolTip("Read the holes again from the GeoPackage table (after editing it in QGIS or "
+                                 "elsewhere): each hole from its collar, azimuth, dip and length")
         bFile.setMenu(m)
         bFile.setToolTip("Where planned holes are kept (table 'planned_holes'): a GeoPackage of their own (made "
                          "when the first hole is planned, unless you pick one), or the strings GeoPackage")
@@ -166,13 +176,16 @@ class Planner(QObject):
         self.tbl.setHorizontalHeaderLabels(COLS)
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.EditKeyPressed |
+                                 QAbstractItemView.EditTrigger.SelectedClicked)
         self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.tbl.setMinimumHeight(140)
         self.tbl.itemSelectionChanged.connect(self._selChanged)
         self.tbl.itemDoubleClicked.connect(lambda _it: self.zoomSelected())
+        self.tbl.itemChanged.connect(self._cellEdited)
         self.tbl.setToolTip("Select holes to change them with the values above (a target-planned hole keeps its "
-                            "target, a collar-planned hole its collar) · double-click zooms to a hole")
+                            "target, a collar-planned hole its collar) · click a selected cell (or F2) to type a "
+                            "new name, collar, azimuth, dip or length · double-click zooms to a hole")
         sec.add(self.tbl)
         self.lblInfo = QLabel("")
         self.lblInfo.setProperty("role", "hint")
@@ -205,6 +218,7 @@ class Planner(QObject):
         prj.readProject.connect(self._projectRead)
         prj.cleared.connect(self.projectCleared)
         prj.layersAdded.connect(lambda *_a: self._fillSurfaces())
+        prj.layersAdded.connect(lambda *_a: QTimer.singleShot(0, self._wireLayers))
         prj.layersRemoved.connect(lambda *_a: self._fillSurfaces())
         QTimer.singleShot(0, self.projectOpened)
         prj.crsChanged.connect(self._applyUnits)
@@ -615,6 +629,8 @@ class Planner(QObject):
                         f"{s[1]:,.1f}" if s and s[1] is not None else "")
                 for k, v in enumerate(vals):
                     it = QTableWidgetItem(v)
+                    if k > 6:                              # target depth and spacing are worked out, not typed
+                        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     if k:
                         it.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
                     if k == 8 and s and s[0]:
@@ -715,6 +731,8 @@ class Planner(QObject):
 
     def projectOpened(self):
         p, ok = QgsProject.instance().readEntry(PROJ_KEY[0], PROJ_KEY[1], "")
+        if ok and p:
+            p = QgsProject.instance().pathResolver().readPath(p) or p        # (recorded relative to the project)
         if ok and p and os.path.exists(p):
             if p != self.path:
                 try:
@@ -768,6 +786,12 @@ class Planner(QObject):
             self.dock.plugin._msg(f"{os.path.dirname(p)} is a protected folder: planned holes not saved.",
                                   Qgis.MessageLevel.Warning, 8)
             return False
+        editing = [ly for ly in self._readers() if ly.isEditable()]
+        if editing:                                       # QGIS is editing the table: the change goes into its
+            for ly in editing:                            # edit buffer (saved when its edits are saved)
+                self._toLayer(ly)
+            self._showFile()
+            return True
         crs = QgsProject.instance().crs()
         mem = QgsVectorLayer(f"LineStringZ?crs={crs.authid()}", TABLE, "memory")
         flds = QgsFields()
@@ -797,10 +821,11 @@ class Planner(QObject):
         if res[0] != QgsVectorFileWriter.WriterError.NoError:
             self.dock.plugin._msg(f"Planned holes not saved: {res[1]}", Qgis.MessageLevel.Critical, 10)
             return False
-        for lyr in QgsProject.instance().mapLayers().values():          # loaded into QGIS: show the change
-            if isinstance(lyr, QgsVectorLayer) and self._reads(lyr):
-                lyr.dataProvider().reloadData()
-                lyr.triggerRepaint()
+        for lyr in self._readers():                                     # loaded into QGIS: show the change
+            lyr.dataProvider().reloadData()
+            lyr.reload()
+            lyr.triggerRepaint()
+        self._wireLayers()
         self._showFile()
         return True
 
@@ -823,6 +848,260 @@ class Planner(QObject):
         lyr = QgsVectorLayer(f"{self.path}|layername={TABLE}", "Planned holes", "ogr")
         if lyr.isValid():
             QgsProject.instance().addMapLayer(lyr)
+            self._wireLayers()
+            self.dock.plugin._msg("Planned holes added to QGIS: edit its table (or, with its pencil on, the holes "
+                                  "with the string edit tools) and the holes follow.", Qgis.MessageLevel.Info, 6)
+
+    # ------------------------------------------------------------------ editing the table / the lines in QGIS
+    def _readers(self):
+        if not self.path:
+            return []
+        return [ly for ly in QgsProject.instance().mapLayers().values()
+                if isinstance(ly, QgsVectorLayer) and self._reads(ly)]
+
+    def _wireLayers(self):
+        """Listen to every QGIS layer reading the table: its edits (attribute table, string tools) reach the holes."""
+        try:
+            readers = self._readers()
+        except RuntimeError:
+            return
+        for ly in readers:
+            if ly.id() not in self._wired:
+                ly.geometryChanged.connect(lambda fid, _g, ly=ly: self._layerEdited(ly, fid, "geom"))
+                ly.attributeValueChanged.connect(lambda fid, _i, _v, ly=ly: self._layerEdited(ly, fid, "attr"))
+                ly.afterCommitChanges.connect(lambda ly=ly: QTimer.singleShot(0, self.refreshFromTable))
+                ly.afterRollBack.connect(lambda ly=ly: QTimer.singleShot(0, self.refreshFromTable))
+                ly.willBeDeleted.connect(lambda lid=ly.id(): self._wired.pop(lid, None))
+            self._wired[ly.id()] = {f.id(): str(f["hole_id"]) for f in ly.getFeatures()}
+
+    def _layerEdited(self, ly, fid, kind):
+        if self._syncing:
+            return
+        key = (ly.id(), fid)
+        if self._pend.get(key) != "geom":                 # a moved line wins over its values changing with it
+            self._pend[key] = kind
+        QTimer.singleShot(0, lambda: self._applyLayerEdits(ly))
+
+    def _applyLayerEdits(self, ly):
+        """Edits waiting in a QGIS layer: each changed hole worked out again and written back (trace and values)."""
+        todo = {fid: k for (lid, fid), k in list(self._pend.items()) if lid == ly.id()}
+        for fid in todo:
+            self._pend.pop((ly.id(), fid), None)
+        if not todo:
+            return
+        ids = self._wired.get(ly.id(), {})
+        changed, notes, bad = [], [], []
+        for fid, kind in todo.items():
+            f = ly.getFeature(fid)
+            if not f.isValid():
+                continue
+            old_id = ids.get(fid, str(f["hole_id"]))
+            i = next((k for k, h in enumerate(self.holes) if h["hole_id"] == old_id), None)
+            if i is None:
+                continue
+            h = self.holes[i]
+            try:
+                if kind == "geom":
+                    pts = [(v.x(), v.y(), v.z()) for v in f.geometry().vertices()]
+                    n, note = PL.apply_trace(h, self._toProject(ly, pts))
+                    if note:
+                        notes.append(f"{h['hole_id']} {note}")
+                else:
+                    g = self._num(f)
+                    vals = {"collar": (g("collar_x"), g("collar_y"), g("collar_z")), "azimuth": g("azimuth"),
+                            "dip": g("dip"), "length": g("length"), "lift": g("lift"), "drift": g("drift"),
+                            "per": g("rate_per") or h["per"],
+                            "target": (g("target_x"), g("target_y"), g("target_z"))}
+                    if abs(g("target_depth") - h["target_depth"]) > 1e-6:
+                        vals["target_depth"] = g("target_depth")
+                    vals = {k: v for k, v in vals.items() if v is not None and
+                            (not isinstance(v, tuple) or all(x is not None for x in v))}
+                    n = PL.apply_values(h, **vals)
+                    name = str(f["hole_id"] or "").strip()
+                    if name and name != h["hole_id"]:
+                        if any(x["hole_id"] == name for x in self.holes):
+                            bad.append(f"{name} is already used")
+                        else:
+                            n["hole_id"] = name
+                    n["comment"] = str(f["comment"] or "") if f.fieldNameIndex("comment") >= 0 else h.get("comment", "")
+            except (ValueError, TypeError) as e:
+                bad.append(f"{h['hole_id']}: {e}")
+                continue
+            for k in ("surf_kind", "surf_ref", "surf_name", "surf_value"):
+                if k in h:
+                    n.setdefault(k, h[k])
+            self.holes[i] = n
+            changed.append(i)
+        if changed:
+            self._toLayer(ly)
+            self.refresh(select=changed)
+        if notes:
+            self.dock.plugin._msg("; ".join(notes[:3]), Qgis.MessageLevel.Info, 6)
+        if bad:
+            self.dock.plugin._msg("Not changed - " + "; ".join(bad[:3]), Qgis.MessageLevel.Warning, 6)
+
+    @staticmethod
+    def _num(f):
+        def g(k):
+            if f.fieldNameIndex(k) < 0:
+                return None
+            v = f[k]
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None
+            return None if v != v else v
+        return g
+
+    def _xf(self, ly, to_layer):
+        prj = QgsProject.instance()
+        a, b = (prj.crs(), ly.crs()) if to_layer else (ly.crs(), prj.crs())
+        return QgsCoordinateTransform(a, b, prj) if a.isValid() and b.isValid() and a != b else None
+
+    def _toProject(self, ly, pts):
+        t = self._xf(ly, False)
+        if t is None:
+            return pts
+        out = []
+        for x, y, z in pts:
+            q = t.transform(QgsPointXY(x, y))
+            out.append((q.x(), q.y(), z))
+        return out
+
+    def _geom(self, ly, h):
+        t = self._xf(ly, True)
+        pts = []
+        for q in h["xyz"]:
+            x, y, z = map(float, q)
+            if t is not None:
+                p = t.transform(QgsPointXY(x, y))
+                x, y = p.x(), p.y()
+            pts.append(QgsPoint(x, y, z))
+        return QgsGeometry(QgsLineString(pts))
+
+    def _values(self, h, fields):
+        c, t = h["collar"], h["target"]
+        v = {"hole_id": h["hole_id"], "mode": h["mode"], "collar_x": c[0], "collar_y": c[1], "collar_z": c[2],
+             "azimuth": h["azimuth"], "dip": h["dip"], "length": h["length"], "target_x": t[0], "target_y": t[1],
+             "target_z": t[2], "target_depth": h["target_depth"], "past": h["past"], "lift": h["lift"],
+             "drift": h["drift"], "rate_per": h["per"], "comment": h.get("comment", "") or "",
+             "changed": datetime.datetime.now().isoformat(timespec="seconds"),
+             "surf_kind": h.get("surf_kind") or "", "surf_ref": h.get("surf_ref") or "",
+             "surf_name": h.get("surf_name") or "", "surf_value": float(h.get("surf_value") or 0.0)}
+        return {fields.indexOf(k): val for k, val in v.items() if fields.indexOf(k) >= 0}
+
+    def _toLayer(self, ly):
+        """The holes written into a QGIS layer that is being edited (its edit buffer): changed lines and values,
+        new holes added, removed ones deleted."""
+        if not ly.isEditable():
+            return
+        self._syncing = True
+        try:
+            fields = ly.fields()
+            have = {}
+            for f in ly.getFeatures():
+                have.setdefault(str(f["hole_id"]), f)
+            ids = self._wired.setdefault(ly.id(), {})
+            for fid, hid in list(ids.items()):          # a renamed hole: found by its old name
+                if hid not in have:
+                    f = ly.getFeature(fid)
+                    if f.isValid():
+                        have[hid] = f
+            keep = set()
+            for h in self.holes:
+                f = have.get(h["hole_id"])
+                if f is None:
+                    f = next((have[o] for fid, o in ids.items() if o in have and
+                              not any(x["hole_id"] == o for x in self.holes)), None)
+                vals = self._values(h, fields)
+                g = self._geom(ly, h)
+                if f is None:
+                    nf = QgsFeature(fields)
+                    for i, val in vals.items():
+                        nf.setAttribute(i, val)
+                    nf.setGeometry(g)
+                    ly.addFeature(nf)
+                    continue
+                keep.add(f.id())
+                if not f.geometry().equals(g):
+                    ly.changeGeometry(f.id(), g)
+                cur = {i: f.attribute(i) for i in vals}
+                diff = {i: val for i, val in vals.items() if fields.at(i).name() != "changed" and not (
+                    isinstance(val, float) and isinstance(cur[i], (int, float)) and abs(cur[i] - val) < 1e-9 or
+                    cur[i] == val)}
+                if diff:
+                    i_ch = fields.indexOf("changed")
+                    if i_ch >= 0:
+                        diff[i_ch] = vals[i_ch]
+                    ly.changeAttributeValues(f.id(), diff, {i: cur.get(i) for i in diff})
+            for f in ly.getFeatures():
+                if f.id() not in keep and str(f["hole_id"]) not in {h["hole_id"] for h in self.holes}:
+                    ly.deleteFeature(f.id())
+            self._wired[ly.id()] = {f.id(): str(f["hole_id"]) for f in ly.getFeatures()}
+            ly.triggerRepaint()
+            if hasattr(self.dock, "_ptRebuild"):
+                self.dock._ptRebuild(ly)               # (Qgis2threejs draws the layer again)
+        finally:
+            self._syncing = False
+
+    def refreshFromTable(self):
+        """The holes read again from the table (each from its collar, azimuth, dip and length), redrawn."""
+        if not self.path or not self._hasTable(self.path):
+            return
+        if any(ly.isEditable() and ly.isModified() for ly in self._readers()):
+            for ly in self._readers():                  # unsaved edits: take them from the layer itself
+                if ly.isEditable():
+                    self._pend.update({(ly.id(), f.id()): "attr" for f in ly.getFeatures()})
+                    self._applyLayerEdits(ly)
+            return
+        rows = self._selected()
+        self.holes = self._read(self.path)
+        self.refresh(select=rows)
+        if not any(ly.isEditable() for ly in self._readers()):
+            self.save()                                  # (the lines rewritten to match the values)
+        self._wireLayers()
+
+    # ------------------------------------------------------------------ editing in the panel's list
+    def _cellEdited(self, it):
+        if self._loading:
+            return
+        r, k = it.row(), it.column()
+        if not (0 <= r < len(self.holes)) or k > 6:
+            return
+        h = self.holes[r]
+        txt = (it.text() or "").strip()
+        try:
+            if k == 0:
+                if not txt or txt == h["hole_id"]:
+                    raise ValueError("")
+                if any(x["hole_id"] == txt for x in self.holes):
+                    raise ValueError(f"{txt} is already used")
+                h["hole_id"] = txt
+                n = h
+            else:
+                val = float(txt.replace(",", "").replace("°", ""))
+                if k in (1, 2, 3):
+                    c = list(h["collar"])
+                    c[k - 1] = val
+                    n = PL.apply_values(h, collar=c)
+                elif k == 4:
+                    n = PL.apply_values(h, azimuth=val)
+                elif k == 5:
+                    if not -90.0 <= val <= 90.0:
+                        raise ValueError("dip is between -90 and 90")
+                    n = PL.apply_values(h, dip=val)
+                else:
+                    if val <= 0:
+                        raise ValueError("the length must be more than 0")
+                    n = PL.apply_values(h, length=val)
+            self.holes[r] = n
+        except ValueError as e:
+            if str(e):
+                self.dock.plugin._msg(f"Not changed - {h['hole_id']}: {e}", Qgis.MessageLevel.Warning, 6)
+            QTimer.singleShot(0, lambda: self.refresh(select=[r]))
+            return
+        self.save()
+        QTimer.singleShot(0, lambda: self.refresh(select=[r]))
 
     # ------------------------------------------------------------------ export
     def export(self, with_survey):

@@ -105,7 +105,7 @@ def show_about(parent):
     from qgis.core import Qgis
     html = (f"<h3>QGeo 3D {_version(PKG_DIR)}</h3>"
             "<p>Mining 3D for the Qgis2threejs window: wireframes, block models, drillholes and drillhole planning, sections, "
-            "strings and point clouds, with Micromine / Datamine / Surpac / Vulcan / Leapfrog files.</p>"
+            "strings and point clouds, from the usual mining files: .tridb, .STR, .DAT, .DHDB, .dm, .str, .dtm, .bmf, .mdl, .msh, OMF, DXF, DWG, .ts, .stl, .ply, .off, .xyz, CSV and .xlsx.</p>"
             f"<p>By Jandals · GNU GPL v2 or later<br>Needs Qgis2threejs (installed: {q2t_ver}) · "
             f"QGIS {Qgis.QGIS_VERSION}</p>"
             f"<p><a href='{REPO}'>GitHub</a> · <a href='{DISCUSSIONS}'>Discussions</a> · "

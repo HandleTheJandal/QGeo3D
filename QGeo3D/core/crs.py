@@ -12,7 +12,8 @@ import os
 
 import numpy as np
 
-NO_CRS_EXT = {".dxf", ".obj", ".dm", ".dtm", ".str", ".mdl", ".bmf", ".dat", ".dhdb", ".grd", ".gdb"}
+NO_CRS_EXT = {".dxf", ".obj", ".dm", ".dtm", ".str", ".mdl", ".bmf", ".dat", ".dhdb", ".grd", ".gdb",
+              ".dwg", ".ts", ".pl", ".vs", ".vo", ".so", ".stl", ".ply", ".off", ".xyz", ".pts"}
 
 
 _ZONE_RE = None

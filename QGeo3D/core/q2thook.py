@@ -498,6 +498,9 @@ class Q3DHook(QObject):
 
     # ----------------------------------------------------------------- UI
     def _pushUi(self):
+        with contextlib.suppress(Exception):
+            from .spelling import american
+            self.js(f"window.Q2T4 && Q2T4.setUsSpelling && Q2T4.setUsSpelling({'true' if american() else 'false'})")
         self.js(f"window.Q2T4 && (Q2T4.setToolbarVisible({'true' if self.webToolbar else 'false'}), "
                 f"Q2T4.setHud({json.dumps(self.hudSpec)}), Q2T4.setQueryOnly && Q2T4.setQueryOnly({json.dumps(self.queryOnly)}), Q2T4.setQueryMode({'true' if self.queryMode else 'false'}), "
                 f"Q2T4.setGrid && Q2T4.setGrid({'true' if self.gridOn else 'false'}), "

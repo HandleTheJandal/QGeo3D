@@ -27,13 +27,32 @@ def is_locked(ml):
         return True
 
 
+def is_drillholes(ml):
+    """A layer of a drillhole GeoPackage QGeo 3D built (collars, traces, interval tables: it holds the table
+    qgeo3d_source, or q2t4_source before 0.17.2). Real drillholes are never edited in QGeo 3D - only planned holes are."""
+    import sqlite3
+    try:
+        src = ml.source().split("|")
+        path = src[0]
+        lname = next((q.split("=", 1)[1] for q in src[1:] if q.lower().startswith("layername=")), "")
+        if not path.lower().endswith(".gpkg") or lname == "planned_holes":
+            return False
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return con.execute("select 1 from gpkg_contents where table_name in ('qgeo3d_source', 'q2t4_source')").fetchone() is not None
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
 def can_unlock(ml):
     """Editing can be switched on: a vector layer whose data can be written (not a read-only import, not a
-    read-only provider) and not in a protected folder."""
+    read-only provider, not drillholes) and not in a protected folder."""
     from .readonly import is_ro
     from .q2thook import is_protected
     try:
-        if not _vector(ml) or is_ro(ml.source()) or ml.readOnly():
+        if not _vector(ml) or is_ro(ml.source()) or ml.readOnly() or is_drillholes(ml):
             return False
         if is_protected(ml.source().split("|")[0]):
             return False
@@ -53,6 +72,8 @@ def why_not(ml):
             return "Read-only import: read from its source file, nothing is written. Save it as a GeoPackage to edit it."
         if is_protected(ml.source().split("|")[0]):
             return "In a protected folder: QGeo 3D writes nothing there."
+        if is_drillholes(ml):
+            return "Drillholes: QGeo 3D never edits real drillholes (only planned holes)."
         if ml.readOnly() or not ml.supportsEditing():
             return "This layer can't be edited."
     except Exception:  # nosec B110 - no reason found: editing isn't blocked

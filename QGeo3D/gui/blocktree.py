@@ -173,6 +173,22 @@ class BlockLayerTree(QObject):
             ls = getattr(self.plugin, "layerSync", None)
             if ls is not None and ml is not None:
                 ls.fromView(ml.id(), checked)
+            if checked:
+                # as in QGIS: ticking a layer ticks the unticked groups above it, so it is shown (the
+                # groups' own handler draws it and the other ticked layers in them)
+                groups, p = [], item.parent()
+                while p is not None:
+                    if tl.isGroup(p) and p.isCheckable() and p.checkState() == Qt.CheckState.Unchecked:
+                        groups.append(p)
+                    p = p.parent()
+
+                def tick(gs=groups[::-1]):          # the outermost group first
+                    for g in gs:
+                        with contextlib.suppress(RuntimeError):
+                            if g.checkState() != Qt.CheckState.Checked:
+                                g.setCheckState(Qt.CheckState.Checked)
+                if groups:
+                    QTimer.singleShot(0, tick)
             return
         from .hostedpc import is_cloud_layer
         if Qt.ItemDataRole.CheckStateRole in roles and ml is not None and is_cloud_layer(ml):

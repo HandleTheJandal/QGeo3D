@@ -213,10 +213,17 @@ class QGeo3DPlugin:
                                "the 3D view's drawing resolution for the card it runs on")
         # camera actions: they only mean something in the 3D window, so they are on its menu and toolbar only
         self.viewActions = []
-        for text, slot in (("Recentre (orbit around wireframes)", lambda: self.hook.recentre()),
-                           ("Centre on the QGIS map (view direction kept)", lambda: self.hook.centreOnMap()),
-                           ("Set orbit point (click in the 3D view)", self.hook.startOrbitPick)):
-            a = QAction(text, mw)
+        # (the same names, icons and tooltips as the 3D window's toolbar and its in-view buttons)
+        from .gui.viewertoolbar import icon as _tb_icon
+        for ic, text, tip, slot in (
+                ("recentre", "Recentre", "Fit wireframes and orbit around their centre", lambda: self.hook.recentre()),
+                ("/mActionPanToSelected.svg", "Centre on QGIS",
+                 "Centre the 3D view on the area of the QGIS map (the view direction is kept)",
+                 lambda: self.hook.centreOnMap()),
+                ("orbit", "Orbit point", "Click a surface in the 3D view to orbit around it (or double-click anywhere)",
+                 self.hook.startOrbitPick)):
+            a = QAction(_tb_icon(ic), text, mw)
+            a.setToolTip(tip)
             a.triggered.connect(lambda _c=False, f=slot: f())
             self.viewActions.append(a)
         # Help ▸ : questions, problem reports, shortcut keys, guide, about (links only - nothing is sent)
@@ -356,10 +363,23 @@ class QGeo3DPlugin:
         self.treeLayout = None
         self.hook.windowConnected.connect(self._onQ2TWindow)
 
-        # if a Q2T window is already open (e.g. plugin reload), re-attach to it
+        # if a Q2T window is already open (e.g. plugin reload or update), re-attach to it
         with contextlib.suppress(Exception):
-            if self.hook.window() is not None:
+            w = self.hook.window()
+            if w is not None:
                 self.hook.inject()
+                QTimer.singleShot(0, lambda w=w: self._dressWindow(w))   # menu, panel, title
+
+    def _dressWindow(self, w):
+        """Give an open 3D window QGeo 3D's menu, panel, toolbar and title, if it hasn't got them."""
+        try:
+            if w is None or sip.isdeleted(w) or self.hook.plain or self.hook._closing(w):
+                return
+            if getattr(self, "q2tWindow", None) is w:      # already dressed
+                return
+            self._onQ2TWindow(w)
+        except Exception as e:
+            log(f"Attach to the open 3D window: {e}")
 
     def _fillAddMenu(self):
         """Plugins / toolbar menu > Add: a fresh copy of the panel's Add menu."""
@@ -377,18 +397,18 @@ class QGeo3DPlugin:
     # ------------------------------------------------- Qgis2threejs window
     def _makeDock(self):
         """Create the panel (again, if Qt destroyed it), its menu entry and its drop handling."""
-        from .gui.dropper import DropFilter, MiningDropHandler
+        from .gui.dropper import CornerDrop, DropFilter
         old_act = self.actPanel
         self.dock = Q2T4Dock(self)
-        # drag and drop: the panel takes every format we read; QGIS's window takes the mining-only ones
+        # drag and drop: the panel takes every format we read; QGIS's window keeps its own and shows a small
+        # QGeo 3D drop box in the map's corner while files we read are dragged over it
         self.dock.setAcceptDrops(True)
         self._dockDrop = DropFilter(self.dock)
         self.dock.installEventFilter(self._dockDrop)
         if self._dropHandler is not None:
             with contextlib.suppress(Exception):
-                self.iface.unregisterCustomDropHandler(self._dropHandler)
-        self._dropHandler = MiningDropHandler(self.dock)
-        self.iface.registerCustomDropHandler(self._dropHandler)
+                self._dropHandler.stop()
+        self._dropHandler = CornerDrop(self.iface, self.dock)
         self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self.dock.hide()                 # never open in the QGIS window unless asked for (menu entry)
         self.actPanel = self.dock.toggleViewAction()
@@ -521,6 +541,7 @@ class QGeo3DPlugin:
             return
         if w is None:
             return
+        self._dressWindow(w)                # a window opened before QGeo 3D loaded (or was reloaded)
         if w.isMinimized():
             if self.dock is not None and getattr(self.dock, "_3dState", None) is not None:
                 self.dock._raise3DWindow()          # restore the state it had before Draw on map
@@ -868,6 +889,50 @@ class QGeo3DPlugin:
             return ("layer", lid) if isinstance(lid, str) and lid else ("none", None)
         return ("group", None)
 
+    def _multiRemove(self, m, tv, idx):
+        """Several rows selected (Ctrl / Shift click): the menu's Remove takes them all out of the 3D view - imported
+        objects removed, QGIS layers unticked. Files are never changed."""
+        if m is None:
+            return
+        sel = [i for i in tv.selectionModel().selectedRows(0)] if tv.selectionModel() else []
+        if len(sel) < 2 or idx not in sel:
+            return
+        objs, lids = [], []
+        for i in sel:
+            k, v = self._layerListTarget(i)
+            if k == "obj" and isinstance(v, (tuple, list)) and len(v) == 2:
+                if v[0] == "wf":
+                    objs.append(("mesh", v[1]))
+                elif v[0] in ("mesh", "overlay"):
+                    objs.append((v[0], v[1]))
+            elif k == "layer" and v:
+                lids.append(v)
+        objs = [o for o in dict.fromkeys(objs) if not (o[0] == "overlay" and o[1] == "strings")]
+        n = len(objs) + len(lids)
+        if n < 2:
+            return
+        dock = self._ensureDock()
+
+        def go():
+            if objs:
+                dock.removeItems(objs)
+            bt = getattr(self, "blockTree", None)
+            for lid in lids:
+                if bt is not None:
+                    with contextlib.suppress(Exception):
+                        bt.setLayerShown(lid, False)
+        old = [a for a in m.actions() if a.text() in ("Remove from the 3D view", "Remove from 3D view")]
+        a = QAction(f"Remove the {n} selected rows from the 3D view", m)
+        a.setToolTip("Imported objects leave the 3D view, QGIS layers are unticked. No file is changed")
+        a.triggered.connect(lambda _c=False: go())
+        if old:
+            m.insertAction(old[0], a)
+            for o in old:
+                m.removeAction(o)
+        else:
+            m.addSeparator()
+            m.addAction(a)
+
     def _layerListMenuFor(self, idx):
         from .gui import layermenu, layersync
         from .gui import panelwidgets as _pw
@@ -884,7 +949,9 @@ class QGeo3DPlugin:
                 return self._cloudLayerMenu(tv, ml)
             return layermenu.layer_menu(self, w, val, tv)
         if kind == "obj":
-            return dock.treeMenu(val, tv)
+            m = dock.treeMenu(val, tv)
+            self._multiRemove(m, tv, idx)
+            return m
         m = QMenu(tv)
         m.setToolTipsVisible(True)
         if kind == "objgroup":
@@ -1477,7 +1544,7 @@ class QGeo3DPlugin:
         except Exception:
             self.dock = None
         with contextlib.suppress(Exception):
-            self.iface.unregisterCustomDropHandler(self._dropHandler)
+            self._dropHandler.stop()
             if self.dock is not None:
                 self.dock.removeEventFilter(self._dockDrop)
         try:
@@ -1575,6 +1642,9 @@ class QGeo3DPlugin:
 
     # --------------------------------------------------------- helpers
     def _msg(self, text, level=Qgis.MessageLevel.Info, duration=6):
+        with contextlib.suppress(Exception):         # in the project's spelling (US in feet projects)
+            from .core.spelling import spell
+            text = spell(text)
         self.iface.messageBar().pushMessage("QGeo 3D", text, level, duration)
         vt = getattr(self, "viewerToolbar", None)          # and in the 3D window, where the work is
         if vt is not None:
@@ -1604,8 +1674,11 @@ class QGeo3DPlugin:
             return self.dock.openVectorFile(path)
         if path.lower().endswith(".tridb") and self.dock is not None:     # may hold many wireframes
             return self.dock.loadTridb(path, crs)
-        if path.lower().endswith(".omf") and self.dock is not None:       # surfaces, lines, points, blocks
+        if path.lower().endswith((".omf", ".ts", ".pl", ".vs", ".vo", ".so", ".stl", ".ply", ".off", ".xyz", ".pts")) \
+                and self.dock is not None:                                 # surfaces, lines, points, blocks
             return self.dock.openOmf(path, crs)
+        if path.lower().endswith(".dwg") and self.dock is not None:       # through DXF
+            return self.dock.openDwg(path, crs)
         with self.busy(f"Reading {os.path.basename(path)}"):
             mesh = meshio.read_file(path)
         by_hand = crs is None                   # (a reload passes the CRS)
@@ -1643,7 +1716,7 @@ class QGeo3DPlugin:
         s = QSettings()
         path, _ = QFileDialog.getOpenFileName(
             self.iface.mainWindow(), "Add wireframe", s.value(SETTINGS_DIR, ""),
-            "Wireframes (*.dxf *.DXF *.obj *.gpkg *.shp *.dm *.DM *.dtm *.DTM *.tridb *.TRIDB *.msh *.omf);;Leapfrog mesh (*.msh);;Open Mining Format (*.omf);;Micromine wireframes (*.tridb *.TRIDB);;Surpac DTM (*.dtm *.DTM);;Datamine wireframe (*pt.dm *tr.dm *PT.dm *TR.dm);;All files (*)")
+            "Wireframes (*.dxf *.DXF *.obj *.gpkg *.shp *.dm *.DM *.dtm *.DTM *.tridb *.TRIDB *.msh *.omf *.ts *.stl *.ply *.off *.dwg);;GOCAD / mesh files (*.ts *.stl *.ply *.off);;Drawings (*.dwg);;Leapfrog mesh (*.msh);;Open Mining Format (*.omf);;Micromine wireframes (*.tridb *.TRIDB);;Surpac DTM (*.dtm *.DTM);;Datamine wireframe (*pt.dm *tr.dm *PT.dm *TR.dm);;All files (*)")
         if not path:
             return
         s.setValue(SETTINGS_DIR, os.path.dirname(path))

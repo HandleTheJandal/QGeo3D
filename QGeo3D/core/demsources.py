@@ -9,7 +9,12 @@ Phase 1 sources
   in pieces. (GA's SRTM 1 Second DEM / DEM-H services didn't answer GetCoverage when this was written, Dec 2026:
   left out until they do.)
 - USGS 3DEP: 1 m (where flown) and 1/3 arc-second (~10 m) DEMs - tiles listed by The National Map API
-  (cloud-optimised GeoTIFFs, read in place).
+  (cloud-optimised GeoTIFFs, read in place) - and the 3DEP best-available image service (1 m where flown, 10 m
+  elsewhere, in one seamless layer).
+- Natural Resources Canada's HRDEM (1 m / 2 m lidar) and MRDEM (30 m, all of Canada): see demextra.py.
+
+Each source reports the share of the area it covers; "fill gaps" (build_filled) stacks sources finest first, each
+filling the cells the ones before it don't have.
 
 Every source is clipped to the area and warped to the project CRS (one GeoTIFF). Heights stay in the source's
 vertical datum unless the local height datum is asked for (AHD, NAVD88, CGVD2013, NZVD2016, ODN, ...: from
@@ -56,6 +61,7 @@ _COUNTRY_BOXES = [("AU", (112.0, -44.5, 154.5, -9.0)), ("NZ", (165.0, -48.0, 179
 
 AUSTRALIA = (112.0, -44.5, 154.5, -9.0)            # lon/lat box: Australian sources and the AHD question
 USA = (-180.0, 17.0, -64.0, 72.0)
+CANADA = (-141.1, 41.6, -52.5, 83.2)
 
 GA_WCS = "https://services.ga.gov.au/gis/services/{svc}/MapServer/WCSServer"
 COP_URL = {30: "https://copernicus-dem-30m.s3.amazonaws.com", 90: "https://copernicus-dem-90m.s3.amazonaws.com"}
@@ -64,9 +70,15 @@ TNM_DATASET = {1: "Digital Elevation Model (DEM) 1 meter", 10: "National Elevati
 
 
 class Source:
-    def __init__(self, key, name, cell, surface, vdatum, region, note=""):
+    def __init__(self, key, name, cell, surface, vdatum, region, note="", kind=None, url=None, zunit=1.0,
+                 celltext=None, short=None, country=None):
         self.key, self.name, self.cell, self.surface, self.vdatum = key, name, cell, surface, vdatum
         self.region, self.note = region, note
+        self.kind, self.url = kind or key, url        # kind: how it is read (image, mtquad, stac:<collection>, cog)
+        self.zunit = zunit                            # metres in one unit of its heights (feet: 0.3048)
+        self.celltext = celltext or f"{cell:g} m"
+        self.short = short or key                     # for the DEM's file name
+        self.country = country                        # national sources: only offered in their country
 
     def __repr__(self):
         return f"Source({self.key})"
@@ -74,16 +86,28 @@ class Source:
 
 SOURCES = [
     Source("usgs1", "USGS 3DEP 1 m lidar DEM", 1.0, "bare earth (lidar)", NAVD88, USA,
-           "Where flown. 10 x 10 km tiles."),
+           "Where flown. 10 x 10 km tiles.", short="USGS1m", country="US"),
+    Source("usgsbest", "USGS 3DEP best available (1 m where flown, 10 m elsewhere)", 1.0, "bare earth", NAVD88, USA,
+           "One seamless layer - no gaps. Requested at the cell you choose.", kind="image",
+           url="https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer",
+           celltext="1-10 m", short="USGSbest", country="US"),
+    Source("hrdem1", "NRCan HRDEM mosaic 1 m (lidar)", 1.0, "bare earth (lidar)", CGVD2013, CANADA,
+           "Natural Resources Canada - all the lidar in its inventory.", kind="stac:hrdem-mosaic-1m",
+           short="HRDEM1m", country="CA"),
+    Source("hrdem2", "NRCan HRDEM mosaic 2 m (lidar)", 2.0, "bare earth (lidar)", CGVD2013, CANADA,
+           "Natural Resources Canada - where only 2 m is published.", kind="stac:hrdem-mosaic-2m", short="HRDEM2m", country="CA"),
     Source("ga5", "Geoscience Australia 5 m DEM from lidar", 5.0, "bare earth (lidar)", AHD, AUSTRALIA,
-           "Where flown - compiled from 1 m lidar surveys."),
-    Source("usgs10", "USGS 3DEP 1/3 arc-second (~10 m) DEM", 10.0, "bare earth", NAVD88, USA, ""),
+           "Where flown - compiled from 1 m lidar surveys.", short="GA5m", country="AU"),
+    Source("usgs10", "USGS 3DEP 1/3 arc-second (~10 m) DEM", 10.0, "bare earth", NAVD88, USA, "", short="USGS10m", country="US"),
+    Source("mrdem30", "NRCan MRDEM 30 m (all of Canada)", 30.0, "bare earth (lidar where flown, else satellite)",
+           CGVD2013, CANADA, "Medium Resolution DEM - complete coverage of Canada.", kind="cog",
+           url="https://canelevation-dem.s3.ca-central-1.amazonaws.com/mrdem-30/mrdem-30-dtm.tif", short="MRDEM30m", country="CA"),
     Source("cop30", "Copernicus GLO-30", 30.0, "surface (includes trees and buildings)", EGM2008, None,
-           "Worldwide."),
+           "Worldwide.", short="Copernicus30"),
     Source("srtm", "SRTM 1 arc-second", 30.0, "surface (radar - includes trees)", EGM96, (-180.0, -56.0, 180.0, 60.0),
-           "Worldwide between 60°N and 56°S."),
+           "Worldwide between 60°N and 56°S.", short="SRTM"),
     Source("cop90", "Copernicus GLO-90", 90.0, "surface (includes trees and buildings)", EGM2008, None,
-           "Worldwide; where a 30 m tile isn't released."),
+           "Worldwide; where a 30 m tile isn't released.", short="Copernicus90"),
 ]
 BY_KEY = {s.key: s for s in SOURCES}
 GA_SVC = {"ga5": "DEM_LiDAR_5m_2025"}
@@ -228,7 +252,8 @@ def _cop_available(urls):
 def _tnm_items(ll, cell):
     q = (f"{TNM_API}?datasets={_q(TNM_DATASET[cell])}&bbox={ll[0]:.6f},{ll[1]:.6f},{ll[2]:.6f},{ll[3]:.6f}"
          "&prodFormats=GeoTIFF&outputFormat=JSON&max=200")
-    data, err = http_get(q, 60)
+    from .demextra import _http
+    data, err = _http(q, 60)
     if err:
         raise RuntimeError(f"The National Map: {err}")
     try:
@@ -251,37 +276,105 @@ def _q(s):
     return quote(s, safe="")
 
 
-def availability(ll):
-    """[(Source, available: True/False/None (unknown), detail text)] for a lon/lat box, best first."""
-    rows = []
-    for s in SOURCES:
-        if not _inside(ll, s.region):
-            continue
+def _row(s, ll, folder):
+    """(Source, available True/False/None, detail, covered share or None) for one source."""
+    from . import demextra as X
+    k = s.kind
+    if k in ("cop30", "cop90"):
+        tiles = _cop_available(_cop_tiles(ll, 30 if k == "cop30" else 90))
+        return s, bool(tiles), ("covers the area" if tiles else "no tile here (sea, or not released)"), \
+            (1.0 if tiles else 0.0)
+    if k == "srtm":
+        tiles = [u for u in _srtm_tiles(ll) if _exists(u)]
+        return s, bool(tiles), ("covers the area" if tiles else "no tile here"), (1.0 if tiles else 0.0)
+    if k == "usgs1":
+        f = X.usgs_1m_coverage(ll, folder)
+        return s, f > 0.005, (f"{f:.0%} of the area" if f > 0.005 else "not flown here"), f
+    if s.key == "usgsbest":                           # seamless: no gaps; say how much of it is 1 m
         try:
-            if s.key in ("cop30", "cop90"):
-                tiles = _cop_available(_cop_tiles(ll, 30 if s.key == "cop30" else 90))
-                rows.append((s, bool(tiles), f"{len(tiles)} tile(s)" if tiles else "no tile here (sea, or not released)"))
-            elif s.key == "srtm":
-                tiles = [u for u in _srtm_tiles(ll) if _exists(u)]
-                rows.append((s, bool(tiles), f"{len(tiles)} tile(s)" if tiles else "no tile here"))
-            elif s.key in ("usgs1", "usgs10"):
-                items = _tnm_items(ll, 1 if s.key == "usgs1" else 10)
-                rows.append((s, bool(items), f"{len(items)} tile(s)" if items else "not flown here"))
-            elif s.key in GA_SVC:
-                frac = _ga_coverage(s.key, ll)
-                if frac is None:
-                    rows.append((s, None, "coverage not checked (service didn't answer)"))
-                else:
-                    rows.append((s, frac > 0.02, f"{frac:.0%} of the area" if frac > 0.02 else "not flown here"))
+            f1 = X.usgs_1m_coverage(ll, folder)
+            return s, True, f"covers the area · 1 m over {f1:.0%}" if f1 > 0.005 else "covers the area (10 m here)", 1.0
+        except Exception:
+            return s, True, "covers the area", 1.0
+    if k == "usgs10":
+        return s, True, "covers the area", 1.0
+    if k in GA_SVC:
+        f = _ga_coverage(k, ll)
+        if f is None:
+            return s, None, "coverage not checked (service didn't answer)", None
+        return s, f > 0.02, (f"{f:.0%} of the area" if f > 0.02 else "not flown here"), f
+    if k == "image":
+        f = X.image_coverage(s.url, ll, folder)
+        if f is None:
+            return s, None, "coverage not checked (service didn't answer)", None
+        return s, f > 0.005, (f"{f:.0%} of the area" if f > 0.005 else "no data here"), f
+    if k.startswith("stac:"):
+        files = X.stac_items(ll, k[5:])
+        f = X.cog_coverage(files, ll) if files else 0.0
+        if f is None:
+            return s, None, "coverage not checked", None
+        return s, f > 0.005, (f"{f:.0%} of the area" if f > 0.005 else "not flown here"), f
+    if k == "cog":
+        f = X.cog_coverage(["/vsicurl/" + s.url], ll)
+        return s, bool(f), ("covers the area" if f and f > 0.99 else f"{(f or 0):.0%} of the area"), f
+    return s, None, "", None
+
+
+def availability(ll, on_row=None):
+    """[(Source, available: True/False/None (unknown), detail text, covered share or None)] for a lon/lat box,
+    finest first. The sources are asked at the same time; on_row(row) is called as each answers (from a worker
+    thread)."""
+    from concurrent.futures import ThreadPoolExecutor
+    gdal_network()
+    folder = tempfile.mkdtemp(prefix="qgeo_dem_")
+    here = country_at((ll[0] + ll[2]) / 2, (ll[1] + ll[3]) / 2)
+    todo = [s for s in SOURCES if _inside(ll, s.region) and (s.country is None or here is None or s.country == here)]
+
+    def one(s):
+        try:
+            r = _row(s, ll, os.path.join(folder, s.key))
         except Exception as e:
-            rows.append((s, None, f"couldn't check: {e}"))
+            t = str(e)
+            busy = any(w in t for w in ("status code 5", "HTTP 5", "timed out", "Timeout"))
+            r = (s, None, "couldn't check - the server is busy (Check sources again)" if busy else
+                 f"couldn't check: {t[:120]}", None)
+        if on_row is not None:
+            try:
+                on_row(r)
+            except Exception:  # nosec B110 - a closed dialog
+                pass
+        return r
+    for s in todo:
+        os.makedirs(os.path.join(folder, s.key), exist_ok=True)
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rows = list(ex.map(one, todo))
+    order = {s.key: i for i, s in enumerate(SOURCES)}
+    rows.sort(key=lambda r: (round(r[0].cell, 3), order[r[0].key]))
     return rows
 
 
 def recommended(rows):
-    """The finest source that covers the area (bare earth before surface at the same cell)."""
+    """The finest source that covers (nearly) all the area; else the one covering most of it, finest first.
+    (bare earth before surface at the same cell: the order of SOURCES)"""
     ok = [r for r in rows if r[1]]
-    return ok[0][0] if ok else None
+    full = [r for r in ok if r[3] is None or r[3] >= 0.95]
+    if full:
+        return full[0][0]
+    return max(ok, key=lambda r: r[3] or 0.0)[0] if ok else None
+
+
+def gap_fillers(rows, first):
+    """The sources after `first` that fill its gaps: coarser or equal ones that have data, finest first, up to the
+    first that covers the whole area."""
+    out = []
+    for r in rows:
+        s, ok, _d, f = r[0], r[1], r[2], r[3]
+        if s is first or not ok or s.cell < first.cell - 1e-9:
+            continue
+        out.append(s)
+        if f is not None and f >= 0.999:
+            break
+    return out
 
 
 # ------------------------------------------------------------------ Geoscience Australia WCS
@@ -349,9 +442,22 @@ def estimate_mb(area_w, area_h, cell):
     return (area_w / cell) * (area_h / cell) * 4 / 1e6
 
 
-def source_files(key, ll, cancel=lambda: False, progress=lambda f, t: None, folder=None):
-    """GDAL paths of the source data over the area (in place for cloud GeoTIFFs, downloaded for GA)."""
+def source_files(key, ll, cancel=lambda: False, progress=lambda f, t: None, folder=None, cell_m=None):
+    """GDAL paths of the source data over the area (in place for cloud GeoTIFFs, downloaded for GA and the
+    image services - those at about cell_m metres)."""
+    from . import demextra as X
     gdal_network()
+    src = BY_KEY[key]
+    if src.kind == "image":
+        return X.image_pieces(src.url, ll, max(src.cell, cell_m or src.cell), folder or tempfile.mkdtemp(
+            prefix="qgeo_dem_"), cancel, progress)
+    if src.kind.startswith("stac:"):
+        files = X.stac_items(ll, src.kind[5:])
+        if not files:
+            raise RuntimeError(f"{src.name}: nothing over this area")
+        return files
+    if src.kind == "cog":
+        return ["/vsicurl/" + src.url]
     if key in ("cop30", "cop90"):
         tiles = _cop_available(_cop_tiles(ll, 30 if key == "cop30" else 90))
         if not tiles:
@@ -366,6 +472,14 @@ def source_files(key, ll, cancel=lambda: False, progress=lambda f, t: None, fold
                 raise Cancelled()
             progress(0.6 * k / (len(tiles) + 1), f"Reading SRTM tile {k} of {len(tiles)}")
         return ["/vsigzip//vsicurl/" + u for u in tiles]
+    if key == "usgs1":                               # the image service (seconds); The National Map's list as a
+        try:                                         # fallback (it can take half a minute, or time out)
+            return X.usgs_1m_pieces(ll, cell_m or 1.0, folder or tempfile.mkdtemp(prefix="qgeo_dem_"), cancel,
+                                    progress)
+        except Cancelled:
+            raise
+        except Exception:  # nosec B110 - try The National Map's tiles instead
+            pass
     if key in ("usgs1", "usgs10"):
         items = _tnm_items(ll, 1 if key == "usgs1" else 10)
         if not items:
@@ -571,7 +685,7 @@ def build(key, area, area_wkt, out_path, cell=None, ahd=False, keep_original=Non
     ll = (ll[0] - pad, ll[1] - pad, ll[2] + pad, ll[3] + pad)
     work = tempfile.mkdtemp(prefix="qgeo_dem_")
     progress(0.02, "Finding the data")
-    files = source_files(key, ll, cancel, progress, work)
+    files = source_files(key, ll, cancel, progress, work, cell_m=float(cell or src.cell) * _metres_per_unit(area_wkt))
     if cancel():
         raise Cancelled()
     vrt = os.path.join(work, "src.vrt")
@@ -594,7 +708,8 @@ def build(key, area, area_wkt, out_path, cell=None, ahd=False, keep_original=Non
         return 0 if cancel() else 1
     opts = gdal.WarpOptions(srcSRS=s_srs, dstSRS=t_srs, outputBounds=area, xRes=cell, yRes=cell,
                             targetAlignedPixels=True, resampleAlg="bilinear", dstNodata=-9999.0,
-                            srcNodata=nd if nd is not None else (0.0 if key == "ga5" else None),
+                            srcNodata=nd if nd is not None else (0.0 if key == "ga5" else
+                                                                 -9999.0 if src.kind in ("image", "usgs1") else None),
                             outputType=gdal.GDT_Float32, multithread=True, callback=cb,
                             creationOptions=["COMPRESS=DEFLATE", "PREDICTOR=3", "TILED=YES", "BIGTIFF=IF_SAFER"],
                             warpOptions=["NUM_THREADS=ALL_CPUS"],
@@ -611,6 +726,8 @@ def build(key, area, area_wkt, out_path, cell=None, ahd=False, keep_original=Non
                     "QGEO3D_VERTICAL_DATUM": VNAMES.get(vto, str(vto)), "QGEO3D_CELL_M": f"{cell:g}"})
     ds.FlushCache()
     ds = None
+    if abs(src.zunit - 1.0) > 1e-9:               # heights in feet at the source: metres first
+        _mul_heights(out_path, src.zunit)
     if conv:
         _apply_shift(out_path, src.vdatum, to_v, lambda f, t: progress(0.9 + 0.08 * f, t))
         vto = to_v
@@ -638,6 +755,100 @@ def build(key, area, area_wkt, out_path, cell=None, ahd=False, keep_original=Non
     progress(1.0, "Done")
     return {"path": out_path, "original": orig, "cell": cell, "vdatum": VNAMES.get(vto, str(vto)), "source": src.name,
             "unit": "ft" if abs(upm - 1.0) > 1e-9 else "m"}
+
+
+def _mul_heights(path, k):
+    """Every height of the GeoTIFF times k (no-data cells kept)."""
+    import numpy as np
+    ds = gdal.Open(path, gdal.GA_Update)
+    b = ds.GetRasterBand(1)
+    nd = b.GetNoDataValue()
+    for y0 in range(0, ds.RasterYSize, 1024):
+        h = min(1024, ds.RasterYSize - y0)
+        a = b.ReadAsArray(0, y0, ds.RasterXSize, h)
+        m = (a != nd) if nd is not None else np.ones(a.shape, bool)
+        a[m] = a[m] * k
+        b.WriteArray(a, 0, y0)
+    b.FlushCache()
+    b = ds = None
+
+
+def build_filled(keys, area, area_wkt, out_path, cell=None, vdatum_to=None, keep_original=None,
+                 cancel=lambda: False, progress=lambda f, t: None, shape_wkt=None):
+    """One DEM from several sources on the same grid: the first where it has heights, each next one filling the
+    cells still empty (finest first). All heights end in one vertical datum: vdatum_to, else the first source's.
+    A filling source that fails is left out (noted). Returns build()'s dict plus 'filled' [(name, share filled)]
+    and 'gaps' (share still empty)."""
+    import numpy as np
+    first = BY_KEY[keys[0]]
+    to_v = vdatum_to or first.vdatum
+    work = tempfile.mkdtemp(prefix="qgeo_dem_")
+    n = len(keys)
+    res0 = None
+    parts = []
+    for i, k in enumerate(keys):
+        s = BY_KEY[k]
+
+        def sub(f, t, i=i, s=s):
+            progress(0.9 * (i + f) / n, f"{s.name}: {t}")
+        p = out_path if i == 0 else os.path.join(work, f"fill{i}.tif")
+        try:
+            r = build(k, area, area_wkt, p, cell=cell, vdatum_to=(to_v if s.vdatum != to_v else None),
+                      keep_original=keep_original if i == 0 else None, cancel=cancel, progress=sub)
+        except Cancelled:
+            raise
+        except Exception as e:
+            if i == 0:
+                raise
+            parts.append((s.name, None, str(e)))
+            continue
+        if i == 0:
+            res0 = r
+        else:
+            parts.append((s.name, p, None))
+    progress(0.92, "Filling the gaps")
+    ds = gdal.Open(out_path, gdal.GA_Update)
+    b = ds.GetRasterBand(1)
+    nd = b.GetNoDataValue()
+    nx, ny = ds.RasterXSize, ds.RasterYSize
+    filled = [0] * len(parts)
+    ods = [(gdal.Open(p) if p else None) for _n, p, _e in parts]      # (kept open: their bands need them)
+    others = [(d.GetRasterBand(1) if d is not None else None) for d in ods]
+    empty = 0
+    for y0 in range(0, ny, 1024):
+        h = min(1024, ny - y0)
+        a = b.ReadAsArray(0, y0, nx, h)
+        hole = (a == nd) | ~np.isfinite(a)
+        for j, ob in enumerate(others):
+            if ob is None or not hole.any():
+                continue
+            o = ob.ReadAsArray(0, y0, nx, h)
+            ond = ob.GetNoDataValue()
+            take = hole & np.isfinite(o) & ((o != ond) if ond is not None else True)
+            a[take] = o[take]
+            filled[j] += int(take.sum())
+            hole &= ~take
+        empty += int(hole.sum())
+        b.WriteArray(a, 0, y0)
+    total = float(nx * ny) or 1.0
+    names = [first.name] + [nm for (nm, p, e), c in zip(parts, filled) if p and c]
+    ds.SetMetadataItem("QGEO3D_SOURCE", "; gaps filled from ".join([names[0], ", ".join(names[1:])]) if
+                       len(names) > 1 else names[0])
+    b.FlushCache()
+    b = ds = None
+    others = ods = None
+    if shape_wkt:
+        progress(0.98, "Clipping to the shape")
+        _clip(out_path, shape_wkt, area_wkt)
+    progress(1.0, "Done")
+    res = dict(res0)
+    res["source"] = names[0] + (f" + {', '.join(names[1:])} (gaps)" if len(names) > 1 else "")
+    res["vdatum"] = VNAMES.get(to_v, str(to_v))
+    res["filled"] = [(nm, c / total) for (nm, p, e), c in zip(parts, filled) if p] + \
+                    [(nm, None) for nm, p, e in parts if not p]
+    res["fill_errors"] = [(nm, e) for nm, p, e in parts if e]
+    res["gaps"] = empty / total
+    return res
 
 
 def _metres_per_unit(wkt):

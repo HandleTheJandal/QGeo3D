@@ -4,9 +4,9 @@
 * 3D window and QGeo 3D panel: every format the plugin reads (wireframes, block models,
   strings, points, drillholes, CSV / Excel tables). Files the plugin doesn't know are passed
   on to Qgis2threejs (it loads glTF models / point clouds dropped on its view).
-* QGIS main window / map canvas: only the mining formats QGIS can't open itself (.tridb, .dm,
-  .bmf, .mdl, .dtm, .DHDB, Micromine / Surpac .str, Micromine .DAT); DXF, CSV, Excel,
-  GeoPackage... keep QGIS's own behaviour there.
+* QGIS main window / map canvas: QGIS's own drag and drop is left alone. While files QGeo 3D reads
+  are dragged over the window, a small "QGeo 3D" box shows in the map's bottom-right corner: drop
+  them there to open them in QGeo 3D, anywhere else for QGIS.
 Drops are handled after the drop event returns, so Explorer isn't held while a CRS dialog is open.
 """
 
@@ -18,10 +18,12 @@ from qgis.PyQt.QtCore import QEvent, QObject, QTimer
 MINING = {".tridb", ".dm", ".bmf", ".mdl", ".dtm", ".dhdb", ".str", ".dat", ".omf", ".msh",
           ".mod", ".sus", ".den", ".grd", ".gdb"}   # (.mod / .sus / .den: UBC-GIF inversion models with their
                                                     #  .msh; .grd: binary grids GDAL can't open; .gdb: line databases)
-WIREFRAME = {".dxf", ".obj", ".gpkg", ".shp"}
+WIREFRAME = {".dxf", ".obj", ".gpkg", ".shp", ".dwg", ".stl", ".ply", ".off"}
+OPEN3D = {".ts", ".pl", ".vs", ".vo", ".so", ".xyz", ".pts"}      # (several objects a file, picked from a list)
+GRIDS = {".asc"}
 TABLES = {".csv", ".txt", ".tsv", ".xlsx", ".xlsm", ".xls", ".ods"}
 CLOUDS = {".las", ".laz"}                # 3D window / panel only: QGIS opens them itself on the map
-ALL = MINING | WIREFRAME | TABLES | CLOUDS
+ALL = MINING | WIREFRAME | TABLES | CLOUDS | OPEN3D | GRIDS
 
 
 def ext(p):
@@ -29,11 +31,13 @@ def ext(p):
 
 
 def is_micromine(path):
+    """A Micromine data file: the extended-file banner, or a header with its field count (... VARIABLES)."""
     try:
         with open(path, "rb") as f:
-            return f.read(37) == b"THIS IS MICROMINE EXTENDED DATA FILE!"
+            head = f.read(4096)
     except OSError:
         return False
+    return head.startswith(b"THIS IS MICROMINE EXTENDED DATA FILE!") or b"VARIABLES\r\n" in head
 
 
 def _paths(mime):
@@ -84,8 +88,8 @@ class MiningDropHandler(QgsCustomDropHandler):
 
     def handleFileDrop(self, file):
         e = ext(file)
-        if e not in MINING:
-            return False
+        if e not in MINING and e not in (OPEN3D - {".xyz"}) | {".stl", ".ply", ".off"}:
+            return False                         # (.xyz: QGIS reads gridded XYZ itself)
         if e == ".dat" and not is_micromine(file):
             return False
         if e == ".gdb" and not os.path.isfile(file):
@@ -291,3 +295,106 @@ class _Catcher(_QW):
         ev.acceptProposedAction()
         self.owner.hide()
         QTimer.singleShot(0, lambda: self.owner.on_drop(urls))
+
+
+class CornerDrop(QObject):
+    """The small drop box in the map's corner (QGIS main window). Watches drags over QGIS's window without taking
+    them; the box shows while files QGeo 3D reads are dragged there, and a drop on it opens them in QGeo 3D."""
+
+    def __init__(self, iface, dock):
+        super().__init__(iface.mainWindow())
+        from qgis.PyQt.QtWidgets import QApplication
+        self.iface, self.dock = iface, dock
+        self.box = None
+        self._hide = QTimer(self)
+        self._hide.setSingleShot(True)
+        self._hide.setInterval(350)
+        self._hide.timeout.connect(self._hideBox)
+        QApplication.instance().installEventFilter(self)
+
+    def stop(self):
+        from qgis.PyQt.QtWidgets import QApplication
+        QApplication.instance().removeEventFilter(self)
+        self._hideBox()
+        if self.box is not None:
+            self.box.deleteLater()
+            self.box = None
+
+    def _ours(self, mime):
+        return any(ext(p) in ALL for p in _paths(mime))
+
+    def _makeBox(self):
+        from qgis.PyQt.QtCore import Qt
+        from qgis.PyQt.QtWidgets import QLabel
+
+        corner = self
+
+        class Box(QLabel):
+            def __init__(self, parent):
+                super().__init__("⬇  QGeo 3D\ndrop here", parent)
+                self.setAcceptDrops(True)
+                self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.setFixedSize(118, 52)
+                self._hot(False)
+
+            def _hot(self, on):
+                self.setStyleSheet(
+                    "QLabel{border:2px dashed %s;border-radius:8px;background:rgba(%s);color:%s;font-weight:600;}"
+                    % (("#1b6fd1", "27,111,209,0.92", "white") if on else ("#1b6fd1", "255,255,255,0.88", "#1b4f8f")))
+
+            def dragEnterEvent(self, ev):
+                if corner._ours(ev.mimeData()):
+                    ev.acceptProposedAction()
+                    corner._hide.stop()
+                    self._hot(True)
+
+            def dragMoveEvent(self, ev):
+                ev.acceptProposedAction()
+
+            def dragLeaveEvent(self, ev):
+                self._hot(False)
+                corner._hide.start()
+
+            def dropEvent(self, ev):
+                ours = [p for p in _paths(ev.mimeData()) if ext(p) in ALL]
+                ev.acceptProposedAction()
+                corner._hideBox()
+                if ours:
+                    QTimer.singleShot(0, lambda: corner.dock.openDropped(ours))
+
+        return Box(self.iface.mapCanvas())
+
+    def _showBox(self):
+        c = self.iface.mapCanvas()
+        if c is None or not c.isVisible():
+            return
+        if self.box is None:
+            self.box = self._makeBox()
+        b = self.box
+        b._hot(False)
+        b.move(c.width() - b.width() - 14, c.height() - b.height() - 14)
+        b.show()
+        b.raise_()
+
+    def _hideBox(self):
+        self._hide.stop()
+        if self.box is not None:
+            self.box.hide()
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.DragLeave, QEvent.Type.Drop):
+            try:
+                w = obj.window() if hasattr(obj, "window") else None
+            except RuntimeError:
+                w = None
+            if w is not None and w is self.iface.mainWindow() and obj is not self.box:
+                if t == QEvent.Type.Drop:
+                    self._hideBox()
+                elif t == QEvent.Type.DragLeave:
+                    self._hide.start()
+                elif self._ours(ev.mimeData()):
+                    self._hide.stop()
+                    if self.box is None or not self.box.isVisible():
+                        self._showBox()
+        return False                     # QGIS handles every drag as it always has

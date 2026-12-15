@@ -280,6 +280,12 @@ def read_file(path):
         if info.get("dropped"):
             mesh.warnings.append(f"{info['dropped']} triangle(s) referenced missing points and were dropped")
         return mesh
+    if low.endswith(".dat"):                # Micromine wireframe as a points + triangles .DAT pair
+        from .micromine import read_mesh_dat
+        mesh, info = read_mesh_dat(path)
+        if info.get("dropped"):
+            mesh.warnings.append(f"{info['dropped']} triangle(s) referenced missing points and were dropped")
+        return mesh
     if low.endswith(".msh"):                # Leapfrog mesh
         from .leapfrog import read_msh
         return read_msh(path)

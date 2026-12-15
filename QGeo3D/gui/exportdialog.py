@@ -136,6 +136,10 @@ class ExportDialog(QDialog):
             QMessageBox.warning(self, "Export", "That folder is ringfenced (protected data) - choose another.")
             return
         key = self.cbFmt.currentData()[0]
+        if key == "dwg":
+            from .odaprompt import ensure
+            if ensure(self) is None:
+                return
         if os.path.exists(p) and key != "tridb" and QMessageBox.question(
                 self, "Export", f"{os.path.basename(p)} exists. Overwrite?") != QMessageBox.StandardButton.Yes:
             return
