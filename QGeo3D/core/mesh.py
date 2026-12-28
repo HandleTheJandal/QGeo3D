@@ -312,8 +312,15 @@ def read_qgis_features(layer, dest_crs=None):
         if xform:
             g.transform(xform)
         tris, counters = [], _new_counters()
-        _collect_ogr(ogr.CreateGeometryFromWkb(bytes(g.asWkb())), tris, counters)
-        if not tris:
+        from . import tinwkb
+        P = tinwkb.points(g)
+        if P is not None:
+            tris = P[:, :3, :]
+            a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]      # (two corners the same: no triangle, left out)
+            tris = tris[(a != b).any(1) & (b != c).any(1) & (a != c).any(1)]
+        else:
+            _collect_ogr(ogr.CreateGeometryFromWkb(bytes(g.asWkb())), tris, counters)
+        if not len(tris):
             continue
         nm = str(f[nf]) if nf and f[nf] not in (None, "") else f"{layer.name()} {f.id()}"
         out.append((f.id(), f, _finish(tris, counters, nm, layer.id())))

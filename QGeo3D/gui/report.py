@@ -75,7 +75,15 @@ class ErrorWatch:
             bar = self.plugin.iface.messageBar()
             item = bar.createMessage("QGeo 3D", "Something went wrong in QGeo 3D.")
             b = QPushButton("Report this problem…")
-            b.clicked.connect(lambda: (show_report(self.plugin, include_error=True), bar.popWidget(item)))
+            def _report(*_a, bar=bar, item=item):
+                # the message first, and only if it is still there: it closes itself after 30 s, and taking out
+                # one QGIS has already deleted (the report window open past that) crashed QGIS
+                from qgis.PyQt import sip
+                with contextlib.suppress(Exception):
+                    if not sip.isdeleted(item):
+                        bar.popWidget(item)
+                show_report(self.plugin, include_error=True)
+            b.clicked.connect(_report)
             item.layout().addWidget(b)
             bar.pushWidget(item, Qgis.MessageLevel.Warning, 30)
 

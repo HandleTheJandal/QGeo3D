@@ -16,6 +16,10 @@ adds the mining tools to it. Qgis2threejs itself is not modified.
 
 Tested on QGIS 3.44 LTR with Qgis2threejs 2.10, and on QGIS 4.4 with Qgis2threejs 3.3 (see *QGIS 4* below).
 
+## Handbook
+
+The [QGeo 3D handbook](QGeo3D/docs/QGeo3D-handbook.pdf) (PDF, 19 pages) covers installing, bringing data in, sections, strings and wireframes, drillholes and drillhole planning, block models, exporting and the shortcut keys. It also comes with the plugin: **Help ▸ Handbook** in the QGeo 3D menu.
+
 ## What it does
 
 **3D view**
@@ -53,15 +57,17 @@ Tested on QGIS 3.44 LTR with Qgis2threejs 2.10, and on QGIS 4.4 with Qgis2threej
 
 | Data | Formats |
 |---|---|
-| Wireframes | Micromine .tridb and pt/tr .DAT pairs, Datamine pt/tr .dm, Surpac .dtm, Leapfrog .msh, DXF, DWG, OBJ, OMF, GOCAD .ts, STL, PLY, OFF, GeoPackage |
-| Strings / points | Micromine .STR / .DAT, Datamine .dm, Surpac .str, DXF, DWG, CSV, OMF, GOCAD .pl / .vs, XYZ |
+| Wireframes | Micromine .tridb and pt/tr .DAT pairs, Datamine pt/tr .dm, Surpac .dtm, Leapfrog .msh, DXF, DWG, OBJ, OMF, GOCAD .ts, STL, PLY, OFF, Shapefile and ArcGIS File Geodatabase (MultiPatch), GeoPackage; MapInfo .tab / .mif as plan outlines with RL fields (write) |
+| Strings / points | Micromine .STR / .DAT, Datamine .dm, Surpac .str, DXF, DWG, CSV, OMF, GOCAD .pl / .vs, XYZ, Shapefile, ArcGIS File Geodatabase, MapInfo .tab / .mif (heights in RL fields) |
 | Block models | Micromine .DAT, Datamine .dm, Leapfrog CSV (with header), CSV, OMF; Vulcan .bmf, Surpac .mdl and GOCAD voxets .vo read only |
 | Drillholes | Micromine .DHDB, Datamine, CSV / Excel (read) |
 | Grids and models | .grd and .asc grids, .gdb line databases, UBC-GIF .msh / .mod inversion models (read) |
 | Point clouds | LAS / LAZ, QGIS point cloud layers (read) |
 
-DWG is read and written through the free [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)
-(QGeo 3D points to the download if it isn't installed). DXF and DWG open by CAD layer: faces as wireframes, 3D
+DWG is read and written through the [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)
+(QGeo 3D points to the download if it isn't installed). The converter is not part of QGeo 3D: you install it from the
+Open Design Alliance under ODA's terms, which allow free use for non-commercial work only; company use needs an ODA
+membership. DWG is optional - DXF works without the converter. DXF and DWG open by CAD layer: faces as wireframes, 3D
 polylines as strings, points as points; a file holding several objects opens from a pick list.
 
 Files that don't record a coordinate system ask for one on import (changeable afterwards). Drag and
@@ -117,3 +123,10 @@ Tagging a release `vX.Y.Z` on GitHub builds the zip and attaches it to the relea
 ## Licence
 
 GNU General Public License v2 or later (see LICENSE), like QGIS and Qgis2threejs.
+
+## Trademarks and independence
+
+Micromine, Datamine, Surpac, Vulcan, Leapfrog, Seequent, Geosoft, Oasis montaj, GOCAD, AutoCAD, DWG, ArcGIS and MapInfo are trademarks of
+their owners. They are named here only to say which files QGeo 3D reads and writes. QGeo 3D is an independent open-source
+project and is not affiliated with, endorsed by or supported by any of these companies. File formats are read from published
+descriptions and from the files themselves; no third-party software is included or decompiled.

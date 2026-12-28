@@ -73,6 +73,7 @@ class LayerPanel(QWidget):
             self.body.deleteLater()
         self.body = widget
         if widget is not None:
+            P.fit_combos(widget)                    # (a long layer / raster name must not widen the panel)
             self.lay.insertWidget(1, widget)
 
     def refresh(self):

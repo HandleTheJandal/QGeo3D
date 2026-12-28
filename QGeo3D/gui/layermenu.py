@@ -65,13 +65,6 @@ def layer_menu(plugin, window, layer_id, parent):
     else:
         shown = bool(lyr.visible)
 
-    src = dock.qgeoStringsFile(ml) if ml is not None else None
-    if src:                                   # a QGeo 3D strings table opened as a plain QGIS layer
-        a = m.addAction(QgsApplication.getThemeIcon("/mActionToggleEditing.svg"), "Edit these strings in QGeo 3D",
-                        lambda: dock.editStringsOf(layer_id))
-        a.setToolTip(f"Make {src} the strings file, so its strings can be selected, moved, cut, linked into "
-                     "wireframes ...\n(the file you work in now is kept as it is)")
-        m.addSeparator()
     a = m.addAction("Show as a 3D surface" if lyr.type == Q.DEM else "Show in 3D")
     a.setCheckable(True)
     a.setChecked(shown)
@@ -115,9 +108,23 @@ def _vector(plugin, window, lyr, m):
     lid = lyr.layerId
     props = lyr.properties or Q.default_props(window, lyr)
     st = Q.describe(lyr, props)
+    from .hostedwf import hosted_opacity
+    hop = hosted_opacity(lid)                 # a wireframe layer QGeo 3D draws: its opacity is the QGIS layer's
+    if hop is not None:
+        st = dict(st, opacity=str(hop))
 
     def change(**ch):
-        return _do(plugin, f"3D style of {lyr.name}", lambda: Q.change(window, lid, **ch))
+        def run():
+            ch2 = dict(ch)
+            op = ch2.pop("opacity", None)
+            if op is not None and hop is not None:
+                if op != "qgis":
+                    hosted_opacity(lid, float(op))
+            elif op is not None:
+                ch2["opacity"] = op
+            if ch2:
+                Q.change(window, lid, **ch2)
+        return _do(plugin, f"3D style of {lyr.name}", run)
 
     mo = m.addMenu("Draw as")
     g = QActionGroup(mo)

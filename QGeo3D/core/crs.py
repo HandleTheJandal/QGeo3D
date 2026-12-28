@@ -75,9 +75,48 @@ def file_crs(path):
                         return c
                 srs = L.GetSpatialRef()
                 if srs is not None:
-                    c = QgsCoordinateReferenceSystem.fromWkt(srs.ExportToWkt())
+                    code = None if srs.GetAuthorityCode(None) else epsg_match(srs)
+                    c = QgsCoordinateReferenceSystem(f"EPSG:{code}") if code else \
+                        QgsCoordinateReferenceSystem.fromWkt(srs.ExportToWkt())
                     if c.isValid():
                         return c
+    return None
+
+
+def epsg_match(srs, min_conf=50):
+    """The EPSG code PROJ identifies for an OGR / OSR coordinate system that carries none - as GDAL reads
+    MapInfo .tab / .mif files (MapInfo stores its own datum and projection numbers, not EPSG codes): the best
+    match at 70% or more, or the only candidate at `min_conf` or more (NZTM reads at 50%: only the datum's
+    name differs). None when nothing matches well enough."""
+    try:
+        if srs.GetAuthorityName(None) == "EPSG" and srs.GetAuthorityCode(None):
+            return int(srs.GetAuthorityCode(None))
+        m = srs.FindMatches() or []
+    except Exception:
+        return None
+    m = [(c, conf) for c, conf in m if c.GetAuthorityName(None) == "EPSG" and c.GetAuthorityCode(None)]
+    if not m:
+        return None
+    best, conf = m[0]
+    if conf >= 70 or (len(m) == 1 and conf >= min_conf):
+        return int(best.GetAuthorityCode(None))
+    return None
+
+
+def layer_epsg_crs(path, layer=None):
+    """A QGIS CRS for a vector file's layer from its EPSG match (see epsg_match), else None. For MapInfo files,
+    whose coordinate systems QGIS otherwise shows as custom ones."""
+    from qgis.core import QgsCoordinateReferenceSystem
+    with contextlib.suppress(Exception):
+        from osgeo import ogr
+        ds = ogr.Open(path)
+        L = (ds.GetLayerByName(layer) if layer else None) or ds.GetLayer(0)
+        srs = L.GetSpatialRef()
+        code = epsg_match(srs) if srs is not None else None
+        ds = None
+        if code:
+            c = QgsCoordinateReferenceSystem(f"EPSG:{code}")
+            return c if c.isValid() else None
     return None
 
 

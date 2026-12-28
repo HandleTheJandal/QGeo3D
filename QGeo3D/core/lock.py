@@ -56,9 +56,26 @@ def can_unlock(ml):
             return False
         if is_protected(ml.source().split("|")[0]):
             return False
+        if not file_writable(ml):
+            return False
         return bool(ml.supportsEditing())
     except Exception:
         return False
+
+
+def file_writable(ml):
+    """The layer's file can be written now (a GeoPackage or shapefile made read-only after it was opened can't:
+    QGIS would let editing start and fail at the save, and every edit in between would be lost)."""
+    import os
+    try:
+        if ml.providerType() != "ogr":
+            return True
+        path = ml.source().split("|")[0]
+        if not os.path.isfile(path):
+            return True
+        return os.access(path, os.W_OK)
+    except Exception:
+        return True
 
 
 def why_not(ml):
@@ -74,6 +91,9 @@ def why_not(ml):
             return "In a protected folder: QGeo 3D writes nothing there."
         if is_drillholes(ml):
             return "Drillholes: QGeo 3D never edits real drillholes (only planned holes)."
+        if not file_writable(ml):
+            return "Its file is read-only (or open in another program): edits couldn't be saved. Make the file " \
+                   "writable, then switch the pencil on."
         if ml.readOnly() or not ml.supportsEditing():
             return "This layer can't be edited."
     except Exception:  # nosec B110 - no reason found: editing isn't blocked

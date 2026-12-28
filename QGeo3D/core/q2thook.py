@@ -423,8 +423,21 @@ class Q3DHook(QObject):
         self._pushUi()
         self._pushExtras()
         self.tuneGpu()
-        for ms in (600, 2500):                   # (saved wireframes come back a moment later): nothing in view -> ours
-            QTimer.singleShot(ms, lambda: self.js("window.Q2T4 && Q2T4.ensureInView && Q2T4.ensureInView()"))
+        tok = json.dumps(self._projectToken())
+        for ms, last in ((600, "false"), (2500, "true")):   # (saved wireframes come back a moment later): nothing in
+            QTimer.singleShot(ms, lambda la=last: self.js(  # view -> ours, once per window and project
+                f"window.Q2T4 && Q2T4.ensureInView && Q2T4.ensureInView({tok}, {la})"))
+
+    @staticmethod
+    def _projectToken():
+        """The open project: another one (opened, or a new blank one) gives another token."""
+        from qgis.core import QgsProject
+        prj = QgsProject.instance()
+        try:
+            made = prj.metadata().creationDateTime().toString("yyyyMMddHHmmsszzz")
+        except Exception:
+            made = ""
+        return f"{prj.fileName()}|{made}"
 
     # ------------------------------------------------------- tubes / labels
     def setTubes(self, name, spec):
@@ -797,9 +810,35 @@ class Q3DHook(QObject):
             self._push(mid)
             if zoom:
                 self.js(f"Q2T4.zoomTo({json.dumps(mid)})")
-        # else: _onSceneLoaded pushes it when the scene arrives
+        else:                    # _onSceneLoaded pushes it when the scene arrives; if the view only was slow to
+            self._pushMissingSoon()                                             # answer, no scene event will come
         self.itemsChanged.emit()
         return mid
+
+    def _pushMissingSoon(self, tries=5):
+        from qgis.PyQt.QtCore import QTimer
+        if getattr(self, "_missingWait", False):
+            return
+        self._missingWait = True
+
+        def go():
+            self._missingWait = False
+            if self._page is None or not self.payloads:
+                return
+            if self.sceneReady():
+                self.inject()
+                ids = self.js("window.Q2T4 ? Q2T4.ids().join('\\n') : null", wait=True)
+                if ids is not None:
+                    present = set(ids.split("\n"))
+                    new = [m for m in list(self.payloads) if m not in present]
+                    for m in new:
+                        self._push(m)
+                    if new and len(new) == len(self.payloads):          # nothing was drawn before: show it
+                        self.js(f"Q2T4.zoomTo({json.dumps(new[-1])})")
+                    return
+            if tries > 1:
+                self._pushMissingSoon(tries - 1)
+        QTimer.singleShot(1500, go)
 
     def removeMesh(self, mid):
         self.payloads.pop(mid, None)

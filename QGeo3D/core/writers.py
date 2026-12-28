@@ -547,7 +547,11 @@ FORMATS = {
                   ("STL (.stl)", ".stl", "stl"),
                   ("PLY (.ply)", ".ply", "ply"),
                   ("OFF (.off)", ".off", "off"),
-                  ("DWG (.dwg, needs the free ODA File Converter)", ".dwg", "dwg")],
+                  ("DWG (.dwg, needs the ODA File Converter)", ".dwg", "dwg"),
+                  ("Shapefile (.shp MultiPatch: ArcGIS Pro, ArcMap)", ".shp", "shp"),
+                  ("ArcGIS File Geodatabase (.gdb folder, MultiPatch)", ".gdb", "fgdb"),
+                  ("MapInfo TAB (.tab, plan outline + RL fields)", ".tab", "tab"),
+                  ("MapInfo MIF / MID (.mif, plan outline + RL fields)", ".mif", "mif")],
     "strings": [("Micromine string file (.STR)", ".STR", "mm_str"),
                 ("Datamine string file (.dm)", ".dm", "dm_str"),
                 ("Surpac string file (.str)", ".str", "sp_str"),
@@ -555,7 +559,11 @@ FORMATS = {
                 ("CSV (one row per point)", ".csv", "csv"),
                 ("Open Mining Format 1.0 (.omf line set)", ".omf", "omf"),
                 ("GOCAD PLine (.pl)", ".pl", "gc_pl"),
-                ("DWG 3D polylines (.dwg, needs the free ODA File Converter)", ".dwg", "dwg")],
+                ("DWG 3D polylines (.dwg, needs the ODA File Converter)", ".dwg", "dwg"),
+                ("Shapefile (.shp 3D lines: ArcGIS Pro, ArcMap)", ".shp", "shp"),
+                ("ArcGIS File Geodatabase (.gdb folder, 3D lines)", ".gdb", "fgdb"),
+                ("MapInfo TAB (.tab, flat lines + RL fields)", ".tab", "tab"),
+                ("MapInfo MIF / MID (.mif, flat lines + RL fields)", ".mif", "mif")],
     "points": [("Micromine data file (.DAT)", ".DAT", "mm_pts"),
                ("Datamine points (.dm)", ".dm", "dm_pts"),
                ("Surpac string file (.str, one point per record)", ".str", "sp_pts"),
@@ -564,17 +572,33 @@ FORMATS = {
                ("Open Mining Format 1.0 (.omf point set)", ".omf", "omf"),
                ("GOCAD VSet (.vs)", ".vs", "gc_vs"),
                ("XYZ text (.xyz)", ".xyz", "xyz"),
-               ("DWG points (.dwg, needs the free ODA File Converter)", ".dwg", "dwg")],
+               ("DWG points (.dwg, needs the ODA File Converter)", ".dwg", "dwg"),
+               ("Shapefile (.shp 3D points)", ".shp", "shp"),
+               ("ArcGIS File Geodatabase (.gdb folder, 3D points)", ".gdb", "fgdb"),
+               ("MapInfo TAB (.tab, RL field)", ".tab", "tab"),
+               ("MapInfo MIF / MID (.mif, RL field)", ".mif", "mif")],
     "blocks": [("Micromine block model (.DAT)", ".DAT", "mm_bm"),
                ("Datamine block model (.dm)", ".dm", "dm_bm"),
                ("Leapfrog block model CSV (embedded header; X Y Z dX dY dZ)", ".csv", "lf_csv"),
                ("CSV (centres + sizes: Vulcan, Surpac import)", ".csv", "csv"),
-               ("Open Mining Format 1.0 (.omf; regular models as a grid)", ".omf", "omf")],
+               ("Open Mining Format 1.0 (.omf; regular models as a grid)", ".omf", "omf"),
+               ("Shapefile (.shp block centres, 3D points)", ".shp", "shp"),
+               ("ArcGIS File Geodatabase (.gdb folder, block centres)", ".gdb", "fgdb"),
+               ("MapInfo TAB (.tab block centres, RL field)", ".tab", "tab")],
 }
 
 
-def export(kind, fmt, path, data, fields=(), name="export"):
-    """Write `data` of `kind` as format key `fmt`. Returns a short description of what was written."""
+def export(kind, fmt, path, data, fields=(), name="export", crs=None):
+    """Write `data` of `kind` as format key `fmt`. Returns a short description of what was written. `crs` (a QGIS
+    coordinate reference system) is written with the GIS formats (Shapefile, File Geodatabase, MapInfo)."""
+    from . import gisformats as GF
+    if fmt in GF.FORMAT_KEYS:
+        _guard(path)
+        wkt = None
+        if crs is not None and crs.isValid():
+            from qgis.core import QgsCoordinateReferenceSystem as _C
+            wkt = crs.toWkt(_C.WktVariant.WKT_PREFERRED_GDAL) if hasattr(_C, "WktVariant") else crs.toWkt()
+        return GF.export(kind, fmt, path, data, fields, name, wkt)
     if fmt in ("omf", "lf_msh", "lf_csv"):
         return _export_open(kind, fmt, path, data, fields, name)
     if fmt in ("gc_ts", "stl", "ply", "off", "gc_pl", "gc_vs", "xyz", "dwg"):

@@ -19,15 +19,16 @@ MINING = {".tridb", ".dm", ".bmf", ".mdl", ".dtm", ".dhdb", ".str", ".dat", ".om
           ".mod", ".sus", ".den", ".grd", ".gdb"}   # (.mod / .sus / .den: UBC-GIF inversion models with their
                                                     #  .msh; .grd: binary grids GDAL can't open; .gdb: line databases)
 WIREFRAME = {".dxf", ".obj", ".gpkg", ".shp", ".dwg", ".stl", ".ply", ".off"}
+GIS = {".tab", ".mif"}                   # MapInfo (shapefiles and GeoPackages above; ArcGIS .gdb folders under MINING)
 OPEN3D = {".ts", ".pl", ".vs", ".vo", ".so", ".xyz", ".pts"}      # (several objects a file, picked from a list)
 GRIDS = {".asc"}
 TABLES = {".csv", ".txt", ".tsv", ".xlsx", ".xlsm", ".xls", ".ods"}
 CLOUDS = {".las", ".laz"}                # 3D window / panel only: QGIS opens them itself on the map
-ALL = MINING | WIREFRAME | TABLES | CLOUDS | OPEN3D | GRIDS
+ALL = MINING | WIREFRAME | TABLES | CLOUDS | OPEN3D | GRIDS | GIS
 
 
 def ext(p):
-    return os.path.splitext(p)[1].lower()
+    return os.path.splitext(p.rstrip("/\\"))[1].lower()      # (a dropped .gdb folder may end in a separator)
 
 
 def is_micromine(path):
@@ -43,7 +44,7 @@ def is_micromine(path):
 def _paths(mime):
     if not mime.hasUrls():
         return []
-    return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+    return [u.toLocalFile().rstrip("/\\") or u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
 
 
 class DropFilter(QObject):
@@ -162,13 +163,36 @@ class ViewDropCatcher(QObject):
             except Exception:
                 self._pressWin = None
             return
-        if self._btn == "out" and over and (self.overlay is None or not self.overlay.isVisible()):
-            from qgis.PyQt.QtWidgets import QApplication
-            if QApplication.mouseButtons():          # a drag inside QGIS itself: Qt's own events cover it
-                return
-            if self._moving():                       # a window being moved over the view (a Save As dialog ...)
-                return
-            self.show()
+        if self._btn != "out":
+            return
+        shown = self.overlay is not None and self.overlay.isVisible()
+        if not over:                     # the drag went off the view again (back to Explorer ...): out of the way
+            if shown:
+                self.hide()
+            return
+        if shown or self._ownWindow():   # (a drag that started in QGIS itself: Qt's own drag events cover it)
+            return
+        if self._moving():               # a window being moved over the view (a Save As dialog ...)
+            return
+        self.show()
+
+    def _ownWindow(self):
+        """The button went down on one of QGIS's own windows. (Asked of Windows, not of Qt: after a drag from
+        another program has crossed a QGIS window, Qt still thinks the button is held - it never saw it let go -
+        and the next drag from Explorer would be taken for one inside QGIS and get no drop box.)"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            h = self._pressWin[0] if self._pressWin else None
+            if not h:
+                return False
+            pid = wintypes.DWORD()
+            u = ctypes.windll.user32
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            return pid.value == os.getpid()
+        except Exception:                # can't tell: treat it as a drag from elsewhere
+            return False
 
     def _winRect(self, pos=None):
         """(window, its rectangle) - the top-level window under the pointer (pos), or the one recorded."""
@@ -252,7 +276,11 @@ class ViewDropCatcher(QObject):
     def hide(self):
         if self.overlay is not None:
             try:
-                self.overlay.hide()
+                if self.overlay.isVisible():
+                    self.overlay.hide()
+                    for w in (self.view, self.w):        # no strip of the dashed box left on screen
+                        if w is not None:
+                            w.update()
             except RuntimeError:
                 self.overlay = None
 

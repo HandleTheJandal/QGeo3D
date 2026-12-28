@@ -1,8 +1,22 @@
 # Changelog
 
 
+## 0.18.0
+- ArcGIS and MapInfo: Shapefile (3D, MultiPatch wireframes), File Geodatabase and MapInfo .tab / .mif open and export; MapInfo coordinate systems are matched to EPSG codes
+- Handbook: Help > Handbook opens the full guide (PDF) that comes with the plugin
+- Strings: Delete node tool (N), or pick nodes with Select and press Delete; a closed string down to its last 2 nodes opens into a line
+- Snapping: anywhere along strings and QGIS line layers (Lines); a moved node is snapped to at its new place
+- Sections: Look along section and stepping keep the zoom, camera and orbit point; click again for the other side
+- Wireframes: moving a node moves every triangle that meets there; layer opacity works; Validate checks only the wireframe picked in Into, which is remembered while you edit
+- Large wireframes: much faster editing of QGIS wireframe layers, and linking of large outlines no longer freezes QGIS
+- Undo: several quick string edits undo one at a time with their wireframe; undo history no longer carries over into the next project
+- Wireframes keep their hand edits and end caps when an unrelated open string is drawn; a wireframe with an opened outline is left as it was
+- QGIS 4: files dropped on the 3D window open and are drawn; the drop box shows for every drag from Explorer
+- A strings GeoPackage opened in QGIS stays an ordinary QGIS layer; a layer whose file is read-only says so instead of failing at the save
+- The panel fits narrow windows; the view no longer jumps to the whole scene after an edit; a crash from an expired error message is fixed
+
 ## 0.17.2
-- More files: GOCAD (.ts .pl .vs .vo voxets as block models), STL / PLY / OFF, XYZ points, .asc grids; DWG through the free ODA File Converter (QGeo 3D points you to the download if it isn't installed)
+- More files: GOCAD (.ts .pl .vs .vo voxets as block models), STL / PLY / OFF, XYZ points, .asc grids; DWG through the ODA File Converter (QGeo 3D points you to the download if it isn't installed)
 - DXF and DWG open by CAD layer: faces as wireframes, 3D polylines as strings, points as points; files holding several objects open from a pick list
 - Export to GOCAD (.ts .pl .vs), STL, PLY, OFF, XYZ and DWG
 - Local mine grids: tie a drawing to real coordinates from pairs of points (shift, rotation, optional scale, the error of each pair); drape flat lines and points onto a DEM or wireframe; both kept per file in the project

@@ -9,7 +9,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOP = os.path.dirname(HERE)
 PKG = "QGeo3D"
-SKIP_DIRS = {"__pycache__"}
+SKIP_DIRS = {"__pycache__", "_to_delete"}
 SKIP_EXT = (".pyc", ".gpkg", ".gpkg-wal", ".gpkg-shm", ".qto3settings", ".zip")
 
 
@@ -34,6 +34,14 @@ def build():
                     z.writestr(info, fh.read())
                 n += 1
     print(f"{out}: {n} files, {os.path.getsize(out):,} bytes")
+    hb = os.path.join(TOP, PKG, "docs", "QGeo3D-handbook.pdf")
+    if os.path.isfile(hb):
+        import datetime
+        when = datetime.datetime.fromtimestamp(os.path.getmtime(hb)).strftime("%Y-%m-%d")
+        print(f"Handbook: docs/QGeo3D-handbook.pdf exported {when} - re-export it from the doc (PDF, A4) if it has "
+              "changed since")
+    else:
+        print("WARNING: no docs/QGeo3D-handbook.pdf - Help > Handbook will have nothing to open")
     return out
 
 

@@ -3,7 +3,7 @@
 (function () {
 	"use strict";
 
-	var VERSION = "0.14.10";
+	var VERSION = "0.14.20";
 	if (window.Q2T4 && window.Q2T4.version === VERSION && typeof window.Q2T4.attach === "function") {
 		window.Q2T4.attach();
 		return;
@@ -44,7 +44,7 @@
 		overlays: {},           // name -> {obj, spec, snapWorld: Float32Array|null}
 		blocks: {},             // id -> {obj, spec} block models (instanced boxes, one mesh per colour class)
 		dig: {active: false, pts: [], kinds: [], events: [], hover: null,
-			  snap: {section: true, surface: true, drill: true, strings: true, wire: false, tol: 12},
+			  snap: {section: true, surface: true, drill: true, strings: true, lines: true, wire: false, tol: 12},
 			  snapOn: true, snapMode: "all", trace: false},
 		digObj: null            // preview group (world coords)
 	};
@@ -720,8 +720,11 @@
 
 	// After the 3D window opens: Qgis2threejs frames only its own layers, so with no QGIS layer shown the view
 	// can start where none of our objects are (or with them behind the camera). Nothing drawn -> frame ours.
-	G.ensureInView = function () {
+	// Once per page and project (token; last = the final try after a load): every later scene rebuild - an edit, a
+	// layer ticked, a new map extent - leaves the view where the user put it, even with none of ours in it.
+	G.ensureInView = function (token, last) {
 		try {
+			if (token !== undefined && app._q2t4FitTok === token) return false;
 			var box = new THREE.Box3();                       // our shown objects only (not Qgis2threejs' scene)
 			G.group.updateMatrixWorld(true);
 			for (var mk in (G.meshes || {})) {
@@ -737,6 +740,7 @@
 				if (oo && oo.visible && String(ok).indexOf("check:") !== 0) box.expandByObject(oo);
 			}
 			if (box.isEmpty()) return false;
+			if (last && token !== undefined) app._q2t4FitTok = token;
 			var cam = app.camera;
 			cam.updateMatrixWorld(true);
 			var fr = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
@@ -1039,8 +1043,8 @@
 	// because Q2T's thick lines (MeshLine) are widened in the shader and can't be raycast.
 	var LINE_TOL = 8;
 
-	function linePick(sx, sy, cam) {
-		var best = null, bestD = LINE_TOL * LINE_TOL;
+	function linePick(sx, sy, cam, tol) {
+		var lim = tol || LINE_TOL, best = null, bestD = lim * lim;
 		var a = new THREE.Vector3(), b = new THREE.Vector3(), pa = new THREE.Vector3(), pb = new THREE.Vector3();
 		var hw = app.width / 2, hh = app.height / 2;
 		function testSeg(pos, i, j, mw) {
@@ -1451,7 +1455,7 @@
 			e.preventDefault(); e.stopPropagation();
 			return;
 		}
-		var TOOLKEYS = {68: "digitise", 69: "select", 77: "move", 73: "insert", 85: "cut", 67: "copy", 79: "close"};
+		var TOOLKEYS = {68: "digitise", 69: "select", 77: "move", 73: "insert", 85: "cut", 67: "copy", 79: "close", 78: "delnode"};
 		if (TOOLKEYS[k] && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (!G.dig.active || k === 68) &&
 				!(G.tri && G.tri.active) && !(G.meas && G.meas.active)) {
 			var ae = document.activeElement;
@@ -1484,7 +1488,7 @@
 	};
 
 	// ------------------------------------------------------------- digitising
-	var SNAP_COLORS = {drill: "#ff2bd6", strings: "#ffe000", surface: "#00e05a", section: "#ff6a00", free: "#ffffff"};
+	var SNAP_COLORS = {drill: "#ff2bd6", strings: "#ffe000", line: "#ffe000", surface: "#00e05a", section: "#ff6a00", free: "#ffffff"};
 
 	function rayAt(clientX, clientY) {
 		var off = offsetOf(app.renderer.domElement);
@@ -1511,7 +1515,7 @@
 		}
 		if (mode === "string") {                                       // string vertices, else anywhere on the line
 			var sv = vertexSnapAt(sx, sy, sn.tol, "strings");
-			return sv || stringLineAt(sx, sy, sn.tol) || freePoint(clientX, clientY);
+			return sv || stringLineAt(sx, sy, sn.tol) || lineAt(sx, sy, sn.tol) || freePoint(clientX, clientY);
 		}
 		if (mode === "surface") {                                      // surfaces only
 			var spi = G.pickInfo(clientX, clientY, {noGraphics: true}), sp = spi && spi.p;
@@ -1549,6 +1553,10 @@
 		if (sn.wire) {                                            // wireframe vertices (triangle mode)
 			var wv = wireVertexAt(sx, sy, sn.tol);
 			if (wv) return wv;
+		}
+		if (sn.lines) {                                           // anywhere along a line: strings, QGIS line layers
+			var la = stringLineAt(sx, sy, sn.tol) || lineAt(sx, sy, sn.tol);
+			if (la) return la;
 		}
 
 		var g = G.sectionGeom(), plane = null;
@@ -1696,6 +1704,12 @@
 		ov._pw = out; ov._pwKey = key;
 		return out;
 	}
+	// nearest point along any shown line within tol px: QGIS line layers drawn by Qgis2threejs (thin or thick),
+	// strings, drillhole traces - not the section frame, query box or the line being digitised
+	function lineAt(sx, sy, tol) {
+		var lp = linePick(sx, sy, app.camera, tol);
+		return lp ? {p: lp.p, kind: "line"} : null;
+	}
 	// nearest point on any string line (our strings, Surpac / Micromine strings) within tol px
 	function stringLineAt(sx, sy, tol) {
 		var best = null, bd = tol * tol, a = new THREE.Vector3(), b = new THREE.Vector3(), qa = new THREE.Vector3(), qb = new THREE.Vector3();
@@ -1727,7 +1741,7 @@
 		if (m === "off") { G.dig.snapOn = false; }
 		else { G.dig.snapMode = m || "all"; G.dig.snapOn = true; }
 		G.dig.events.push({type: "snapToggled", on: G.dig.snapOn, mode: G.dig.snapMode});
-		var names = {all: "all", node: "nodes (vertices)", string: "string lines", surface: "surfaces"};
+		var names = {all: "all", node: "nodes (vertices)", string: "lines", surface: "surfaces"};
 		status(G.dig.snapOn ? "Snapping to " + names[G.dig.snapMode] + " (S toggles)" : "Snapping off (S toggles)", 2500);
 		if (G.dig.active && G._hoverXY) G.digHover(G._hoverXY[0], G._hoverXY[1]);
 		return G.dig.snapMode;
@@ -1758,7 +1772,7 @@
 			var f = o.getObjectByName("faces");
 			if (!f) continue;
 			f.updateMatrixWorld(true);
-			var key = f.matrixWorld.elements.join(",");
+			var key = f.matrixWorld.elements.join(",") + ":" + geomSig(f.geometry);     // (a moved node: new key)
 			if (!m._wv || m._wvKey !== key) {
 				var a = f.geometry.getAttribute("position"), n = Math.min(a.count, 300000), w = new Float32Array(n * 3);
 				for (var i = 0; i < n; i++) {
@@ -2715,6 +2729,12 @@
 		render();
 	};
 
+	// identity + edit count of a geometry: changes when it is replaced or its points are changed in place
+	function geomSig(g) {
+		if (!g) return "";
+		var a = g.attributes && g.attributes.position;
+		return (g.uuid || g.id || "") + "." + (a ? (a.version || 0) + "." + a.count : "");
+	}
 	function overlaySnapWorld(ov) {
 		if (ov.snapWorld) return ov.snapWorld;
 		ov.obj.updateMatrixWorld(true);
@@ -2752,15 +2772,18 @@
 			var L = app.scene.mapLayers[id];
 			if (!L || !L.visible || (L.type !== "line" && L.type !== "point") || !L.objectGroup) continue;
 			L.objectGroup.updateMatrixWorld(true);
-			var objs = [], n = 0, nMesh = 0;
+			var objs = [], n = 0, nMesh = 0, sig = [];
 			L.objectGroup.traverse(function (o) {
 				var loc = q2tSnapLocal(o);
 				if (loc === undefined) return;
 				objs.push([o, loc]);
+				sig.push(geomSig(o.geometry));
 				if (loc) { n += loc.length; nMesh++; } else n += o.geometry.attributes.position.count;
 			});
+			// (which geometries, and their versions: a layer redrawn after an edit - a node moved - has the same
+			//  count and placement but new shapes, and must not keep snapping to the old corners)
 			var key = objs.length + ":" + nMesh + ":" + n + ":" + (objs[0] ? objs[0][0].matrixWorld.elements.join(",") : "") +
-				(objs.length > 1 ? ":" + objs[objs.length - 1][0].matrixWorld.elements.join(",") : "");
+				(objs.length > 1 ? ":" + objs[objs.length - 1][0].matrixWorld.elements.join(",") : "") + ":" + sig.join("|");
 			if (L._q2t4Snap && L._q2t4SnapKey === key) { out.push(L._q2t4Snap); continue; }
 			if (n > Q2T_SNAP_MAX) { L._q2t4Snap = new Float32Array(0); L._q2t4SnapKey = key; continue; }
 			var w = new Float32Array(n * 3), v = new THREE.Vector3(), k = 0;
@@ -3108,27 +3131,40 @@
 		return true;
 	};
 
-	// look along the section (A on the left, B on the right), fitting its length
+	// Look along the section: the camera turns to face the section square on, keeping the orbit point and how far
+	// away it is (the zoom). The first click looks with A on the left and B on the right; clicked again while
+	// looking along it, the view flips to the other side (B on the left).
 	G.viewSection = function () {
 		var g = G.sectionGeom();
 		if (!g) return;
-		var cam = app.camera, zrange = sectionZRange(g);
-		var zc = (zrange[0] + zrange[1]) / 2, zr = zrange[1] - zrange[0];
-		var target = new THREE.Vector3(g.C.x, g.C.y, zc);
-		var w = g.len * 1.1, h = zr * 1.1, dist;
-		if (cam.isPerspectiveCamera) {
-			var vfov = cam.fov * Math.PI / 360;
-			dist = Math.max(h / 2 / Math.tan(vfov), w / 2 / (Math.tan(vfov) * cam.aspect)) + g.half;
-		} else {
-			dist = Math.max(w, h) * 2;
-			cam.zoom = Math.min((cam.right - cam.left) / w, (cam.top - cam.bottom) / h);
-			cam.updateProjectionMatrix();
+		var cam = app.camera, t = app.controls.target;
+		var n = new THREE.Vector3(g.n.x, g.n.y, 0);
+		if (n.lengthSq() < 1e-12) return;
+		n.normalize();
+		var dir = new THREE.Vector3().subVectors(t, cam.position);
+		var dist = dir.length();
+		var flat = new THREE.Vector3(dir.x, dir.y, 0);
+		var side = 1;                                            // looking along +n: A left, B right
+		if (flat.lengthSq() > 1e-12 && dist > 0) {
+			flat.normalize();
+			var level = Math.abs(dir.z) / dist < 0.02;          // already looking level ...
+			var along = flat.dot(n);
+			if (level && along > 0.999) side = -1;               // ... along the section: the other side
 		}
-		cam.position.copy(target).addScaledVector(g.n, -dist);
+		if (!(dist > 0)) {                                       // nothing to keep (camera on the orbit point)
+			var zr = sectionZRange(g);
+			dist = Math.max(g.len, zr[1] - zr[0], 10);
+		}
+		cam.position.copy(t).addScaledVector(n, -side * dist);
+		cam.position.z = t.z;
+		cam.up.set(0, 0, 1);
 		if (cam.far < dist * 3) { cam.far = dist * 3; cam.updateProjectionMatrix(); }
-		app.controls.target.copy(target);
-		cam.lookAt(target);
+		cam.lookAt(t);
+		if (G.updateGrid) G.updateGrid();
 		app.updateControlsAndRender();
+		status(side > 0 ? "Looking along the section: A on the left, B on the right (click again for the other side)"
+			: "Looking along the section from the other side: B on the left, A on the right", 3000);
+		return side;
 	};
 
 	// slide camera + target by d (map units) along the section view direction
@@ -4099,6 +4135,13 @@
 	G.editRedraw = function () {
 		editEnsure();
 		var e = G.edit, o = e.obj, all = [], seg = [];
+		// what is under the cursor may be gone (a node or string deleted, undone, or redrawn from the file): forgotten,
+		// or the drawing below stops half way at a point that isn't there
+		var there = function (h) { return !!(h && e.items && e.items[h[0]] && e.items[h[0]].w[h[1]]); };
+		if (!there(e.hot)) e.hot = null;
+		if (!there(e.hotPt)) e.hotPt = null;
+		if (e.drag && !there(e.drag)) { e.drag = null; if (app.controls) app.controls.enabled = true; }
+		if (!there(e.hotSeg) || !there([e.hotSeg[0], e.hotSeg[1] + 1])) e.hotSeg = null;
 		var tfa = [], tea = [];
 		for (var tk in (e.triSel || {})) {
 			var tw = e.triSel[tk].w;
@@ -4185,9 +4228,12 @@
 			var wv = wireVertexAt(cx - off0.left, cy - off0.top, G.dig.snap.tol);
 			if (wv && !(e.dragOrig && wv.p.distanceTo(e.dragOrig) < 1e-6)) return wv.p;   // (not where it started)
 		}
-		if (s && s.kind !== "section") return s.p;
+		// a free point (snapping off, nothing under the cursor) is on the plane through the orbit point: not that
+		// depth - the node moves in its own plane (parallel to the section, else facing the camera), so it never
+		// jumps towards or away from the viewer
+		if (s && s.kind !== "section" && s.kind !== "free") return s.p;
 		var g = G.sectionGeom(), plane;
-		if (g) plane = new THREE.Plane().setFromNormalAndCoplanarPoint(g.n, g.C);
+		if (g) plane = new THREE.Plane().setFromNormalAndCoplanarPoint(g.n, cur);
 		else {
 			var dir = new THREE.Vector3(); app.camera.getWorldDirection(dir);
 			plane = new THREE.Plane().setFromNormalAndCoplanarPoint(dir, cur);
@@ -4220,15 +4266,17 @@
 		return best;
 	}
 	G.setEditMode = function (m) {
+		if ((m || "move") !== G.edit.mode) G.edit.selPts = {};      // another tool changes the nodes' numbers
 		G.edit.mode = m || "move";
-		G.edit.hot = null; G.edit.hotSeg = null;
+		G.edit.hot = null; G.edit.hotSeg = null; G.edit.hotPt = null;
 		var tips = {move: "Move: drag a node; drag a string by its line, or a selected string by a node (it snaps there) - the selected strings move together · Delete removes the vertex under the cursor",
 			insert: "Insert point: click on a string segment (snaps to strings, drillholes, surfaces)",
 			cut: "Cut: click a vertex or segment - an open string splits in two, a closed outline opens (that segment is removed)",
 			copy: "Copy: click a string to duplicate it",
 			link: "Link: click strings one after another - each is linked to the one before · Backspace undoes the last · Enter / Esc finishes · right-drag pans · Ctrl+drag rotates",
 			cap: "Close end: click a closed outline to cap the wireframe there (tie lines across it guide the triangles; click again to redo) · Backspace undoes · Esc ends · right-drag pans · Ctrl+drag rotates",
-			select: "Select: click a wireframe triangle, or a segment = string, click a vertex = point · Shift+click adds / removes · drag a box on empty space (Shift adds) · Ctrl+drag rotates · F2 renames · Delete deletes the selected points (else strings)"};
+			select: "Select: click a wireframe triangle, or a segment = string, click a node = that node · Shift+click adds / removes · drag a box on empty space (Shift adds) · Ctrl+drag rotates · F2 renames · Delete deletes the picked nodes (else the strings)",
+			delnode: "Delete node: click a node of a string to remove it · Ctrl+Z puts it back"};
 		status((tips[G.edit.mode] || "") + " · S snapping · Esc ends");
 		if (G.edit.active) G.editRedraw();
 		return G.edit.mode;
@@ -4249,8 +4297,11 @@
 		G.editRedraw();
 	}
 	G.setSelectedStrings = function (ids) {           // from the panel's list
+		// nodes picked on a string that stays selected stay picked: the lists send the selection back after a pick, and
+		// losing the node there made Delete ask for the whole string
+		var kept = G.edit.selPts || {};
 		G.edit.sel = {}; G.edit.selPts = {};
-		(ids || []).forEach(function (id) { G.edit.sel[id] = true; });
+		(ids || []).forEach(function (id) { G.edit.sel[id] = true; if (kept[id]) G.edit.selPts[id] = kept[id]; });
 		if (G.edit.active) G.editRedraw();
 	};
 	function boxDiv() {
@@ -4334,15 +4385,31 @@
 	}
 
 	function editItem(it) {                                // a vertex-edit item; 'skip': vertices without handles
-		var o = {id: it.id, closed: !!it.closed, w: it.pts.map(function (p) { return G.mapToWorld(p[0], p[1], p[2]); })};
+		var o = {id: it.id, closed: !!it.closed};
+		if (it.b64) {                                       // a QGIS wireframe layer: all its nodes, x y z doubles
+			var f8 = new Float64Array(b64ToBuffer(it.b64)), nw = [];
+			for (var fi = 0; fi < f8.length; fi += 3) nw.push(G.mapToWorld(f8[fi], f8[fi + 1], f8[fi + 2]));
+			o.w = nw;
+		} else o.w = it.pts.map(function (p) { return G.mapToWorld(p[0], p[1], p[2]); });
 		if (it.skip && it.skip.length) { o.skip = {}; it.skip.forEach(function (k) { o.skip[k] = true; }); }
 		return o;
 	}
 	G.setEditItems = function (spec) {
+		var old = {}, picks = G.edit.selPts || {};
+		(G.edit.items || []).forEach(function (it) { old[it.id] = it; });
 		G.edit.items = (spec.items || []).map(function (it) {
 			return editItem(it);
 		});
-		G.edit.hot = null; G.edit.hotSeg = null; G.edit.drag = null;
+		// picked nodes are kept by number: only while the string has the same nodes in the same places
+		var now = {};
+		G.edit.items.forEach(function (it) { now[it.id] = it; });
+		for (var id in picks) {
+			var a = old[id], b = now[id], same = !!(a && b && a.w.length === b.w.length);
+			for (var k in picks[id]) if (same && picks[id][k] && !(a.w[+k] && b.w[+k] && a.w[+k].distanceTo(b.w[+k]) < 0.001)) same = false;
+			if (!same) delete picks[id];
+		}
+		if (G.edit.drag && app.controls) app.controls.enabled = true;      // (a drag cut short: the view turns again)
+		G.edit.hot = null; G.edit.hotSeg = null; G.edit.hotPt = null; G.edit.drag = null;
 		if (G.edit.active) G.editRedraw();
 	};
 
@@ -4355,10 +4422,11 @@
 		if (G.pmeas && G.pmeas.active) G.stopPathMeasure();
 		if (G.queryMode) G.setQueryMode(false);
 		var e = G.edit;
+		e.selPts = {};
 		e.items = (spec.items || []).map(function (it) {
 			return editItem(it);
 		});
-		e.active = true; e.hot = null; e.drag = null; e.hotSeg = null;
+		e.active = true; e.hot = null; e.drag = null; e.hotSeg = null; e.hotPt = null;
 		e.mode = spec.mode || e.mode || "move";
 		if (!e.hooked && !app._q2t4EditHook) {
 			e.hooked = app._q2t4EditHook = true;
@@ -4377,7 +4445,7 @@
 	G.stopEdit = function () {
 		var e = G.edit;
 		if (!e.active) return;
-		e.active = false; e.drag = null; e.hot = null;
+		e.active = false; e.drag = null; e.hot = null; e.hotSeg = null; e.hotPt = null;
 		if (app.controls) app.controls.enabled = true;
 		G.editRedraw();
 		G.syncToolControls();
@@ -4393,7 +4461,7 @@
 			var pk = G.pickTarget || {pick: "all"}, triOnly = pk.pick === "triangles", noTri = pk.pick === "strings" || pk.pick === "features";
 			var hv0 = triOnly ? null : editNearest(ev.clientX, ev.clientY), hs0 = triOnly ? null : editNearestSeg(ev.clientX, ev.clientY);
 			if (hv0 && String(e.items[hv0[0]].id).indexOf("m:") === 0) hv0 = null;       // a wireframe corner: its triangle
-			if (hv0 && String(e.items[hv0[0]].id).indexOf("s:") !== 0) { if (!hs0) hs0 = [hv0[0]]; hv0 = null; }   // a feature: whole
+			if (hv0 && !/^[sg]:/.test(String(e.items[hv0[0]].id))) { if (!hs0) hs0 = [hv0[0]]; hv0 = null; }   // a point feature: whole
 			var hit = hv0 || hs0, ctrl = ev.shiftKey;           // Shift+click adds / removes
 			e.sel = e.sel || {}; e.selPts = e.selPts || {};
 			if (hv0) {                                     // a vertex: select that point (and show its string)
@@ -4448,6 +4516,18 @@
 			} else if (e.mode === "cut" && (hv || hs)) {
 				if (hv) G.dig.events.push({type: "stringCut", id: e.items[hv[0]].id, i: hv[1]});
 				else { m = G.worldToMap(hs[2]); G.dig.events.push({type: "stringCut", id: e.items[hs[0]].id, seg: hs[1], p: [m.x, m.y, m.z]}); }
+			} else if (e.mode === "delnode") {           // Delete node: the clicked node goes
+				if (!hv) { status("Click on a node of a string", 2000); ev.stopPropagation(); ev.preventDefault(); return; }
+				it = e.items[hv[0]];
+				var nodes = it.w.length - (it.closed && it.w.length > 1 && it.w[0].distanceTo(it.w[it.w.length - 1]) < 1e-6 ? 1 : 0);
+				var isStr = String(it.id).indexOf("s:") === 0;     // a string opens at 2 nodes; a polygon keeps 3
+				if (nodes > (it.closed && !isStr ? 3 : 2)) {       // (a closed ring may repeat its first point)
+					G.dig.events.push({type: "vertexDeleted", id: it.id, i: hv[1]});
+					if (it.closed && isStr && nodes === 3) {
+						it.w = it.w.slice(0, 3); it.w.splice(hv[1] % 3, 1); it.closed = false;
+						status("Two nodes left: the outline is now a line \u00b7 Ctrl+Z puts it back", 3500);
+					} else it.w.splice(hv[1], 1);
+				} else status(it.closed ? "A polygon keeps at least 3 nodes" : "A string keeps at least 2 nodes", 2500);
 			} else if (e.mode === "copy" && (hv || hs)) {
 				var cid = e.items[(hv || hs)[0]].id, cids = [cid];
 				if (e.sel && e.sel[cid]) cids = Object.keys(e.sel).filter(function (k) { return e.sel[k]; });   // the selection

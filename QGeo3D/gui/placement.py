@@ -21,6 +21,16 @@ from ..core import localgrid as LG
 SCOPE, ENTRY = "QGeo3D", "placements"
 
 
+
+def _pop(bar, item):
+    """Take a message off the bar if QGIS hasn't deleted it already (it closes itself after its timeout)."""
+    from qgis.PyQt import sip
+    try:
+        if not sip.isdeleted(item):
+            bar.popWidget(item)
+    except Exception:  # nosec B110 - gone already
+        pass
+
 def _norm(p):
     return os.path.normcase(os.path.abspath(p or ""))
 
@@ -125,11 +135,11 @@ def hint(dock, path, els):
     item = bar.createMessage("QGeo 3D", f"{name}: {' and '.join(bits)}.")
     if local:
         b = QPushButton("Tie to real coordinates…")
-        b.clicked.connect(lambda: (bar.popWidget(item), tie_dialog(dock, path)))
+        b.clicked.connect(lambda: (_pop(bar, item), tie_dialog(dock, path)))
         item.layout().addWidget(b)
     if flat:
         b = QPushButton("Drape onto a surface…")
-        b.clicked.connect(lambda: (bar.popWidget(item), drape_dialog(dock, path)))
+        b.clicked.connect(lambda: (_pop(bar, item), drape_dialog(dock, path)))
         item.layout().addWidget(b)
     bar.pushWidget(item, Qgis.MessageLevel.Info, 30)
 

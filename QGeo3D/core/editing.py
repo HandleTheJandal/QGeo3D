@@ -3,6 +3,7 @@
 view) and how a moved / deleted vertex is written back."""
 
 import json
+import os
 
 import numpy as np
 from qgis.core import QgsGeometry, QgsLineString, QgsPoint, QgsProject
@@ -132,14 +133,22 @@ def move_string_vertex(store, fid, i, p):
     _write_string(store, fid, pts)
 
 
+def _reclose(ring):
+    """An outline's nodes with the first one again at the end; with only 2 left the loop opens: a plain line."""
+    return np.vstack([ring, ring[:1]]) if len(ring) >= 3 else ring
+
+
 def delete_string_vertex(store, fid, i):
     pts = string_points(store, fid)
     closed = len(pts) > 3 and np.linalg.norm(pts[0] - pts[-1]) < 1e-3
-    if len(pts) <= 2:
+    nodes = len(pts) - 1 if closed else len(pts)        # a closed outline repeats its first point at the end
+    if nodes <= 2:                                       # a string keeps 2 nodes
         return False
-    pts = np.delete(pts, i, axis=0)
-    if closed and i in (0, len(pts)):
-        pts[-1 if i == 0 else 0] = pts[0 if i == 0 else -1]
+    if closed:
+        ring = np.delete(pts[:-1], i % nodes, axis=0)    # (the repeated end is the first node)
+        pts = _reclose(ring)
+    else:
+        pts = np.delete(pts, i, axis=0)
     _write_string(store, fid, pts)
     return True
 
@@ -164,7 +173,9 @@ def update_saved_wireframe(path, wf_no, mesh, layer_crs=None):
     if layer_crs is not None:
         v = transform_xyz(v, QgsProject.instance().crs(), layer_crs)
     ds = ogr.Open(path, 1)
-    lyr = ds.GetLayerByName("wireframes") if ds is not None else None
+    if ds is None:                     # read-only, locked by another program, or gone: say so, never "saved"
+        raise PermissionError(f"can't write to {os.path.basename(path)} (read-only or open in another program)")
+    lyr = ds.GetLayerByName("wireframes")
     if lyr is None:
         return False
     st = mesh.stats()
@@ -191,7 +202,9 @@ def update_saved_wireframe(path, wf_no, mesh, layer_crs=None):
             sg = feat.GetField(i_sg) if i_sg >= 0 and feat.IsFieldSetAndNotNull(i_sg) else None
             if sg:
                 feat.SetField("tonnes", to_m3(st["volume"]) * float(sg))
-        lyr.SetFeature(feat)
+        if lyr.SetFeature(feat) != 0:
+            ds = None
+            raise OSError(f"wireframe {wf_no} couldn't be written to {os.path.basename(path)}")
         ok = True
     ds = None
     return ok
@@ -340,21 +353,20 @@ def close_string(store, fid):
 
 
 def delete_string_vertices(store, fid, idx):
-    """Delete several vertices of one string (highest first). Returns how many went; keeps >= 2 points
-    (3 + closure for a closed outline)."""
+    """Delete several vertices of one string (highest first). Returns how many went; keeps 2 points (a
+    closed outline down to 2 opens into a line)."""
     pts = string_points(store, fid)
     closed = _is_closed(pts)
     n_unique = len(pts) - (1 if closed else 0)
     idx = sorted({int(i) % n_unique if closed else int(i) for i in idx}, reverse=True)
-    keep_min = 3 if closed else 2
     gone = 0
     ring = pts[:-1] if closed else pts
     for i in idx:
-        if len(ring) - 1 < keep_min:
+        if len(ring) - 1 < 2:
             break
         ring = np.delete(ring, i, axis=0)
         gone += 1
-    out = np.vstack([ring, ring[:1]]) if closed else ring
+    out = _reclose(ring) if closed else ring
     _write_string(store, fid, out)
     return gone
 

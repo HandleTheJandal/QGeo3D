@@ -84,6 +84,10 @@ class Style3DDialog(QDialog):
         self.spOp.setDecimals(0)
         self.spOp.setSuffix(" %")
         self._opText = None
+        from .hostedwf import hosted_opacity
+        self._hostedOp = hosted_opacity(layer.layerId) if hasattr(layer, "layerId") else None
+        if self._hostedOp is not None:            # QGeo 3D draws this layer: its opacity is the QGIS layer's
+            st = dict(st, opacity=str(self._hostedOp))
         if st["opacity"] == "qgis":
             self.spOp.setValue(100)
         else:
@@ -185,7 +189,13 @@ class Style3DDialog(QDialog):
             if lyr is None:
                 QMessageBox.information(self, "3D style", "This layer is no longer in the 3D view's layer list.")
                 return False
-            props = Q.normalize(self.w, lyr, Q.build(lyr, self.props, self.choices()))
+            ch = self.choices()
+            if getattr(self, "_hostedOp", None) is not None:
+                from .hostedwf import hosted_opacity
+                op = ch.pop("opacity", None)
+                if op not in (None, "qgis"):
+                    hosted_opacity(self.layerId, float(op))
+            props = Q.normalize(self.w, lyr, Q.build(lyr, self.props, ch))
             Q.apply(self.w, self.layerId, props)
             self.props = dict(props)
             d = Q.describe(lyr, props)

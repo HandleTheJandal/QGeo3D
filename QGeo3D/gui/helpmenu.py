@@ -23,6 +23,8 @@ SHORTCUTS = [
         ("I", "Insert vertices"),
         ("U", "Cut strings"),
         ("C", "Copy strings"),
+        ("N", "Delete string nodes (click a node)"),
+        ("Delete", "With Select: delete the picked nodes, else the selected strings"),
         ("O", "Close the selected strings"),
         ("Ctrl+Z or Backspace", "Undo: the last click of what you're doing (a point, a corner, a picked string), "
                                 "otherwise the last finished edit"),
@@ -51,6 +53,23 @@ SHORTCUTS = [
 
 def open_url(url):
     QDesktopServices.openUrl(QUrl(url))
+
+
+def handbook_path():
+    return os.path.join(PKG_DIR, "docs", "QGeo3D-handbook.pdf")
+
+
+def open_handbook(parent=None):
+    """Help > Handbook: the handbook that comes with the plugin (a PDF, opened in the computer's PDF viewer)."""
+    HANDBOOK = handbook_path()
+    from qgis.PyQt.QtCore import QUrl
+    from qgis.PyQt.QtGui import QDesktopServices
+    from qgis.PyQt.QtWidgets import QMessageBox
+    if os.path.isfile(HANDBOOK) and QDesktopServices.openUrl(QUrl.fromLocalFile(HANDBOOK)):
+        return True
+    QMessageBox.information(parent, "QGeo 3D handbook",
+                            f"The handbook could not be opened here. It is in the plugin folder:\n{HANDBOOK}")
+    return False
 
 
 def _version(pkg_dir):
@@ -105,7 +124,10 @@ def show_about(parent):
     from qgis.core import Qgis
     html = (f"<h3>QGeo 3D {_version(PKG_DIR)}</h3>"
             "<p>Mining 3D for the Qgis2threejs window: wireframes, block models, drillholes and drillhole planning, sections, "
-            "strings and point clouds, from the usual mining files: .tridb, .STR, .DAT, .DHDB, .dm, .str, .dtm, .bmf, .mdl, .msh, OMF, DXF, DWG, .ts, .stl, .ply, .off, .xyz, CSV and .xlsx.</p>"
+            "strings and point clouds, from Micromine, Datamine, Surpac, Vulcan, Leapfrog, Geosoft, GOCAD, AutoCAD, ArcGIS and MapInfo files, plus OMF, STL, PLY, OFF, XYZ, CSV and Excel.</p>"
+            "<p style='color:#666'><small>QGeo 3D is independent and not affiliated with or endorsed by these software makers; "
+            "their names are trademarks of their owners and are used only to say which files it reads. DWG uses the ODA File "
+            "Converter, free from the Open Design Alliance for non-commercial use only.</small></p>"
             f"<p>By Jandals · GNU GPL v2 or later<br>Needs Qgis2threejs (installed: {q2t_ver}) · "
             f"QGIS {Qgis.QGIS_VERSION}</p>"
             f"<p><a href='{REPO}'>GitHub</a> · <a href='{DISCUSSIONS}'>Discussions</a> · "

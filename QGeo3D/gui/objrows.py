@@ -439,8 +439,8 @@ class ObjectRows(QObject):
         return out
 
     def _selectionChanged(self, *_a):
-        if self._busy:
-            return
+        if self._busy or getattr(getattr(self.plugin, "quickRows", None), "_busy", False):
+            return                       # (the Active in 3D / Recently used rows being redrawn: nobody picked anything)
         try:
             self.plugin._ensureDock().treeSelection(self._selected())
         except Exception as e:

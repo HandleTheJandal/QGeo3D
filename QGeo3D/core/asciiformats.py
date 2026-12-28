@@ -683,7 +683,7 @@ def dwg_to_dxf(dwg, out_dir, version="ACAD2018", timeout_s=300):
     import subprocess  # nosec B404 - runs the converter the user installed, with fixed arguments
     exe = oda_converter()
     if exe is None:
-        raise RuntimeError("DWG needs the free ODA File Converter (opendesign.com ▸ Guestfiles ▸ ODA File "
+        raise RuntimeError("DWG needs the ODA File Converter (opendesign.com ▸ Guestfiles ▸ ODA File "
                            "Converter). Install it, or save the drawing as DXF in AutoCAD")
     src = os.path.join(out_dir, "dwg_in")
     dst = os.path.join(out_dir, "dxf_out")
@@ -709,7 +709,7 @@ def dxf_to_dwg(dxf, out_path, version="ACAD2018", timeout_s=300):
     import tempfile
     exe = oda_converter()
     if exe is None:
-        raise RuntimeError("DWG needs the free ODA File Converter (opendesign.com ▸ Guestfiles ▸ ODA File "
+        raise RuntimeError("DWG needs the ODA File Converter (opendesign.com ▸ Guestfiles ▸ ODA File "
                            "Converter)")
     work = tempfile.mkdtemp(prefix="qgeo_dwg_")
     src, dst = os.path.join(work, "in"), os.path.join(work, "out")

@@ -206,6 +206,21 @@ class HostedWireframes(QObject):
         self._wire(ml)
         QTimer.singleShot(0, self.dock._fillWfList)
 
+    def hosts(self, lid):
+        """A layer whose triangles QGeo 3D draws (Qgis2threejs can't): its 3D look comes from its QGIS style."""
+        return lid in self.mids
+
+    def setLayerOpacity(self, lid, percent):
+        """Opacity of a wireframe layer QGeo 3D draws: the QGIS layer's own opacity (which the drawing follows, and
+        the QGIS map shows too). The 3D style's opacity setting is Qgis2threejs's and never reached it."""
+        ml = QgsProject.instance().mapLayer(lid)
+        if ml is None or not self.hosts(lid):
+            return False
+        ml.setOpacity(max(0.0, min(1.0, float(percent) / 100.0)))
+        ml.triggerRepaint()
+        self.soon(lid)
+        return True
+
     def _live(self, lid):
         return any(m in self.hook.meshes for m in self.mids.get(lid, []))
 
@@ -402,7 +417,8 @@ class HostedWireframes(QObject):
         if lid in self._wired:
             return
         self._wired.add(lid)
-        for sig in ("rendererChanged", "styleChanged", "dataChanged", "afterCommitChanges", "opacityChanged"):
+        for sig in ("rendererChanged", "styleChanged", "dataChanged", "afterCommitChanges", "afterRollBack",
+                    "geometryChanged", "opacityChanged"):
             s = getattr(ml, sig, None)
             if s is not None:
                 with contextlib.suppress(Exception):
@@ -437,6 +453,10 @@ class HostedWireframes(QObject):
                     with contextlib.suppress(Exception):
                         self.hook.removeMesh(mid)
             self._wired.discard(lid)
+            t = self._timers.pop(lid, None)          # its redraw timer goes with it (one a layer stayed behind)
+            if t is not None:
+                t.stop()
+                t.deleteLater()
 
     def reapply(self):
         """After a project is read (3D window open): layers that were drawn in 3D are ticked again."""
@@ -452,8 +472,7 @@ class HostedWireframes(QObject):
     def save(self, mid, mesh):
         """Write an edited hosted wireframe back to its feature. True when written."""
         from qgis.core import QgsGeometry
-        from osgeo import ogr
-        from ..core import lock
+        from ..core import lock, tinwkb
         from ..core.q2thook import is_protected
         p = parse(mid)
         if p is None:
@@ -474,16 +493,8 @@ class HostedWireframes(QObject):
         if ml.crs().isValid() and prj is not None and ml.crs() != prj:
             from ..core.crs import transform_xyz
             v = transform_xyz(v, prj, ml.crs())
-        tin = ogr.Geometry(ogr.wkbTINZ)
-        for a, b, c in mesh.triangles:
-            ring = ogr.Geometry(ogr.wkbLinearRing)
-            for i in (a, b, c, a):
-                ring.AddPoint(float(v[i, 0]), float(v[i, 1]), float(v[i, 2]))
-            tri = ogr.Geometry(ogr.wkbTriangleZ)
-            tri.AddGeometry(ring)
-            tin.AddGeometry(tri)
         g = QgsGeometry()
-        g.fromWkb(bytes(tin.ExportToIsoWkb()))
+        g.fromWkb(tinwkb.tin_wkb(v, mesh.triangles))
         self.dock._savingHosted = True
         try:
             ok = ml.changeGeometry(fid, g)               # into QGIS's edit session: unsaved until saved there
@@ -493,3 +504,19 @@ class HostedWireframes(QObject):
         if not ok:
             self.dock.plugin._msg(f"{ml.name()}: the layer did not accept the change - not saved.", Qgis.MessageLevel.Warning, 8)
         return bool(ok)
+
+
+def hosted_opacity(lid, percent=None):
+    """For the layer menu and the 3D style panel: if QGeo 3D draws this layer, set its opacity (percent given)
+    and return True; with no percent, its opacity now in % (None when QGeo 3D doesn't draw it)."""
+    try:
+        from qgis.utils import plugins
+        hw = getattr(getattr(plugins.get("QGeo3D"), "dock", None), "hostedWf", None)
+    except Exception:
+        hw = None
+    if hw is None or not hw.hosts(lid):
+        return None if percent is None else False
+    if percent is None:
+        ml = QgsProject.instance().mapLayer(lid)
+        return round(ml.opacity() * 100) if ml is not None else None
+    return hw.setLayerOpacity(lid, percent)

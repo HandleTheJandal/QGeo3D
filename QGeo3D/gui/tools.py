@@ -5,6 +5,7 @@ the section plot PDF. Mixed into Q2T4Dock."""
 import contextlib
 import json
 import os
+import time
 
 from qgis.PyQt.QtCore import QSettings, Qt, QTimer
 from qgis.PyQt.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
@@ -205,6 +206,12 @@ class ToolsMixin:
         # what the tools work on follows the row picked in the layer list: a wireframe -> its corners, strings ->
         # strings; a hidden wireframe is never edited
         pk = getattr(self, "_pickTarget", None) or {"pick": "all"}
+        if pk.get("pick") == "triangles" and pk.get("mesh") not in self.hook.meshes:
+            # the wireframe picked in the layer list has gone (removed, another project opened): back to everything,
+            # or the edit tools found nothing to work on with strings in plain view
+            pk = {"pick": "all"}
+            self._pickTarget = None
+            self.hook.js("window.Q2T4 && Q2T4.setPickTarget && Q2T4.setPickTarget({pick: 'all'})")
         items = []
         if pk.get("pick") != "triangles":
             try:
@@ -398,7 +405,7 @@ class ToolsMixin:
             kind = el.geometryType()
             pts, line = kind == Qgis.GeometryType.Point, kind == Qgis.GeometryType.Line
             nl = len(getattr(self, "_layerSel", []) or [])
-            ok = {"move": True, "select": True, "insert": not pts, "cut": line, "copy": not pts}
+            ok = {"move": True, "select": True, "insert": not pts, "cut": line, "copy": not pts, "delnode": not pts}
             rules = [(b, ok.get(m, False), self.WHY_POINTS if pts else self.WHY_LAYER)
                      for m, b in getattr(self, "strToolButtons", {}).items()]
             rules += [(getattr(self, "bStrClose", None), line, self.WHY_LAYER),
@@ -633,17 +640,42 @@ class ToolsMixin:
         try:
             for p in points:
                 oid = str(p.get("id"))
+                idx = sorted({int(i) for i in (p.get("idx") or [])}, reverse=True)   # (from the end: numbers hold)
+                if oid.startswith("g:"):                 # a line / polygon of a QGIS layer: node by node
+                    asked += len(idx)
+                    total += self._geomDeleteNodes(oid, idx)
+                    continue
                 if not oid.startswith("s:"):
                     continue
-                asked += len(p.get("idx") or [])
-                total += E.delete_string_vertices(self.store, int(oid[2:]), p.get("idx") or [])
+                asked += len(idx)
+                total += E.delete_string_vertices(self.store, int(oid[2:]), idx)
         except Exception as e:
             self.plugin._msg(f"Points not deleted: {e}", Qgis.MessageLevel.Critical, 8)
         msg = f"{total} point(s) deleted"
         if total < asked:
-            msg += f" - {asked - total} kept (a string needs 2 points, a closed outline 3)"
+            msg += f" - {asked - total} kept (a string keeps 2 points, a polygon 3)"
         self.plugin._msg(msg, Qgis.MessageLevel.Info, 5)
         self._refreshEditItems()
+
+    def _geomDeleteNodes(self, oid, idx):
+        """Delete nodes idx (highest first) of a QGIS layer's line part / polygon ring 'g:fid:part:ring', keeping
+        2 points on a line (a closed one down to 2 opens) and 3 corners on a ring. One undo step a node. Returns how many went."""
+        ml = self._ptLayer()
+        if ml is None:
+            return 0
+        _g, fid, part, ring = oid.split(":")
+        poly = ml.geometryType() == Qgis.GeometryType.Polygon
+        done = 0
+        for i in idx:
+            vs = self._rings(ml.getFeature(int(fid)).geometry()).get((int(part), int(ring))) or []
+            if len(vs) <= (4 if poly else 2) or i >= len(vs):
+                continue
+            before = len(vs)
+            self._geomVertexEdit(oid, "delete", i)
+            after = len(self._rings(ml.getFeature(int(fid)).geometry()).get((int(part), int(ring))) or [])
+            if after < before:
+                done += 1
+        return done
 
     def _syncToolButtons(self, mode):
         for m, b in getattr(self, "strToolButtons", {}).items():
@@ -1086,10 +1118,26 @@ class ToolsMixin:
             self.plugin._msg(f"{m.name} isn't saved in the strings GeoPackage: the change is in the 3D view only - "
                              "Export writes it to a file.", Qgis.MessageLevel.Info, 8)
 
+    def _undoSameFile(self):
+        """Another strings file in use since the last undo step: the steps on the old file's strings and saved
+        wireframes go (its built1 is not this file's built1). Steps on QGIS layers stay."""
+        p = self.wireframeGpkg() or getattr(self.store, "path", None)
+        now = os.path.normcase(os.path.abspath(p)) if p else None
+        was = getattr(self, "_undoFile", None)
+        self._undoFile = now
+        if was is None or was == now:
+            return
+
+        def keep(e):
+            return e[0] == "point" or (e[0] != "strings" and not str(e[1]).startswith("built"))
+        self._triUndo = [e for e in getattr(self, "_triUndo", None) or [] if keep(e)]
+        self._redo = [e for e in getattr(self, "_redo", None) or [] if keep(e)]
+
     def _pushTriUndo(self, entry, keep_redo=False):
         """One undo step: a wireframe change ('add' / 'del' / 'mesh') or a strings change ('strings')."""
         if not hasattr(self, "_triUndo"):
             self._triUndo = []
+        self._undoSameFile()
         self._triUndo.append(entry)
         del self._triUndo[:-50]
         if not keep_redo:
@@ -1124,6 +1172,11 @@ class ToolsMixin:
             return
         if cur["key"] != last["key"]:
             self._pushTriUndo(("strings", last))
+            # the edits made since the wireframes were last relinked: the next relink belongs to all of them
+            if getattr(self, "_strBurstDone", True):
+                self._strBurst, self._strBurstDone = [], False
+            self._strBurst.append(self._triUndo[-1])
+            self._strFresh = (self._triUndo[-1], time.monotonic())
 
     def _strRestore(self, snap):
         from qgis.core import QgsFeature, QgsGeometry
@@ -1182,6 +1235,7 @@ class ToolsMixin:
 
     def undoAny(self):
         """Ctrl+Z: undo the last string or wireframe edit."""
+        self._undoSameFile()
         st = getattr(self, "_triUndo", None)
         if st and st[-1][0] == "point":
             self._pointUndo(st.pop())
@@ -1189,13 +1243,13 @@ class ToolsMixin:
         if st and st[-1][0] == "strings":
             entry = st.pop()
             try:
-                cur = self._strSnapshot()
-                self._strRestore(entry[1])
+                self._strUndoStep(entry, self._redoPush, "undone")
             except Exception as e:
                 self.plugin._msg(f"Can't undo: {e}", Qgis.MessageLevel.Warning, 6)
                 return
-            self._redoPush(("strings", cur))
-            self.plugin._msg("Undone: string edit (Ctrl+Y redoes)", Qgis.MessageLevel.Info, 3)
+            n = len(entry[2]) if len(entry) > 2 and entry[2] else 0
+            self.plugin._msg("Undone: string edit" + (f" and {n} wireframe(s) linked from it" if n else "")
+                             + " (Ctrl+Y redoes)", Qgis.MessageLevel.Info, 3)
             return
         if st and st[-1][0] == "mesh" and len(st[-1]) > 4 and st[-1][4]:
             self._redoPush(("split", st[-1][1]))          # (redo: split it again)
@@ -1210,6 +1264,70 @@ class ToolsMixin:
             return
         self.undoTriangle()
 
+    def _attachToStringsUndo(self, mid, m):
+        """A wireframe relinked by itself after its strings moved: its shape before goes into the string edit's
+        undo step, so Ctrl+Z puts back the strings and the wireframe together (before, the relink was a step of its
+        own: the first Ctrl+Z took back only the wireframe, and the redo list was cleared). Several quick edits
+        are relinked once, 0.7 s after the last: the shape belongs to the first of them - undoing the later ones
+        relinks to the strings as they then are. True when attached."""
+        st = getattr(self, "_triUndo", None)
+        fresh, burst = getattr(self, "_strFresh", None), getattr(self, "_strBurst", None)
+        # only edits made moments ago, still on top: never an older step (it would put back the wrong shape)
+        if not st or not fresh or not burst or fresh[0] is not st[-1] or time.monotonic() - fresh[1] > 10:
+            return False
+        k = next((i for i, e in enumerate(st) if e is burst[0]), None)
+        if k is None or any(e[0] != "strings" for e in st[k:]):
+            return False
+        e = st[k]
+        meshes = dict(e[2]) if len(e) > 2 and e[2] else {}
+        meshes.setdefault(mid, m)
+        st[k] = burst[0] = (e[0], e[1], meshes)
+        if k == len(st) - 1:
+            self._strFresh = (st[k], fresh[1])        # (the step was replaced: keep it recognised)
+        self._strBurstDone = True                      # (the next string edit starts another)
+        return True
+
+    def _strUndoStep(self, entry, push, label):
+        """Undo or redo one strings step: the strings, then the wireframes relinked with it (as they were);
+        push(entry) records the opposite step. The relinked wireframes are marked as up to date with the
+        restored strings, so the auto relink doesn't run again (and clear the redo list)."""
+        meshes = entry[2] if len(entry) > 2 and entry[2] else {}
+        cur = self._strSnapshot()
+        cur_meshes = {}
+        for mid in meshes:
+            if mid in self.hook.meshes:
+                cur_meshes[mid] = self._meshCopy(mid)
+        self._strRestore(entry[1])
+        self._gateBypass = True
+        try:
+            for mid, old in meshes.items():
+                m = self.hook.meshes.get(mid)
+                if m is not None and old is not None:
+                    self._replaceMesh(mid, m, old.triangles, f"{label} with its strings", vertices=old.vertices)
+        finally:
+            self._gateBypass = False
+        if meshes:
+            self._wfResync(list(meshes))
+            self._editFollowsMesh()
+        self._quietRelink = True                       # any other wireframe of these strings follows, with no step
+        self._strBurst, self._strBurstDone = [], True
+        push(("strings", cur, {k: v for k, v in cur_meshes.items() if v is not None}))
+
+    def _wfResync(self, mids):
+        """Saved wireframes mids taken as up to date with the strings as they are now (no auto relink)."""
+        from ..core.strings import string_records
+        try:
+            recs = {r[0]: r for r in string_records(self.store)}
+            ssig = self.__dict__.setdefault("_wfStrSigs", {})
+            tsig = self.__dict__.setdefault("_wfTieSigs", {})
+            for mid in mids:
+                info = self._wfInfo(mid)
+                if info and len(info[0]) >= 2 and all(n in recs for n in info[0]):
+                    ssig[self._wfKey(mid)] = self._strSig(recs, info[0])
+                    tsig[self._wfKey(mid)] = self._tieSig(recs, info[0])
+        except Exception as e:
+            log(f"Wireframe fingerprints after undo: {e}")
+
     def _redoPush(self, entry):
         if not hasattr(self, "_redo"):
             self._redo = []
@@ -1218,6 +1336,7 @@ class ToolsMixin:
 
     def redoAny(self):
         """Ctrl+Y / Ctrl+Shift+Z: redo what Ctrl+Z undid."""
+        self._undoSameFile()
         r = getattr(self, "_redo", None)
         if not r:
             self.plugin._msg("Nothing to redo.", Qgis.MessageLevel.Info, 3)
@@ -1225,9 +1344,7 @@ class ToolsMixin:
         entry = r.pop()
         try:
             if entry[0] == "strings":
-                cur = self._strSnapshot()
-                self._strRestore(entry[1])
-                self._pushTriUndo(("strings", cur), keep_redo=True)
+                self._strUndoStep(entry, lambda e: self._pushTriUndo(e, keep_redo=True), "redone")
                 self.plugin._msg("Redone: string edit", Qgis.MessageLevel.Info, 3)
             elif entry[0] == "mesh":
                 mid, snap = entry[1], entry[2]
@@ -1402,14 +1519,13 @@ class ToolsMixin:
         self._editedWfs = set()
 
     def validateSelected(self):
-        """Validate button: the wireframes selected in the Wireframing box (all, if none is)."""
-        mids = [d[1] for d in (self._key(it) for it in self.lstStrings.selectedItems())
-                if isinstance(d, (tuple, list)) and d[0] == "wf"]
-        mids = mids or [k for k in self.hook.meshes if not str(k).startswith("bm:")]
-        if not mids:
-            self.plugin._msg("No wireframe in the 3D view.", Qgis.MessageLevel.Info, 5)
+        """Validate button: the wireframe picked in Into - only that one (never every wireframe in the view)."""
+        tgt = self.wfTarget() if hasattr(self, "wfTarget") else None
+        if tgt is None:
+            self.plugin._msg("Pick the wireframe to check in Into (under Wireframing), then Validate.",
+                             Qgis.MessageLevel.Info, 6)
             return
-        self.validateWireframes(mids, quiet_if_clean=False)
+        self.validateWireframes([tgt], quiet_if_clean=False)
 
     def _markProblems(self, reports):
         """Open edges red, edges shared by 3+ triangles magenta, bad triangles yellow (3D overlays)."""
@@ -1703,6 +1819,9 @@ class ToolsMixin:
         from ..core import editing as E
         oid, i = str(ev.get("id")), int(ev.get("i"))
         try:
+            if oid.startswith("n:"):
+                self._tinNodeEdit(ev)
+                return
             if oid.startswith("g:"):
                 self._geomVertexEdit(oid, "move" if ev["type"] == "vertexMoved" else "delete", i, ev.get("p"))
                 return
@@ -1836,8 +1955,13 @@ class ToolsMixin:
 
     @staticmethod
     def _rings(g):
-        """{(part, ring): [(vertex number, QgsPoint)]} of a geometry, in order."""
+        """{(part, ring): [(vertex number, QgsPoint)]} of a geometry, in order (a TIN: a part a triangle)."""
         out = {}
+        from ..core import tinwkb
+        P = tinwkb.points(g)
+        if P is not None:
+            from qgis.core import QgsPoint
+            return {(i, 0): [(4 * i + j, QgsPoint(*q)) for j, q in enumerate(t)] for i, t in enumerate(P.tolist())}
         try:
             n = g.constGet().nCoordinates()
         except AttributeError:
@@ -1848,7 +1972,69 @@ class ToolsMixin:
             if not ok:
                 continue
             out.setdefault((vid.part, vid.ring), []).append((k, g.vertexAt(k)))
+        if not out and n:
+            # TIN / polyhedral surface: QGIS 3.44 can't number their vertices (vertexIdFromVertexNr is false), so
+            # each triangle (patch) is read itself - one ring per patch, numbered on through the patches
+            surf = g.constGet()
+            if hasattr(surf, "numPatches"):
+                k = 0
+                for pi in range(surf.numPatches()):
+                    patch = surf.patchN(pi)
+                    ring = patch.exteriorRing() if patch is not None else None
+                    pts = list(ring.points()) if ring is not None else []
+                    if pts:
+                        out[(pi, 0)] = [(k + j, q) for j, q in enumerate(pts)]
+                    k += len(pts)
         return out
+
+    def _tinItems(self, ml, fid, g):
+        """The edit item of one wireframe feature: 'n:fid', every node once (a node is shared by the triangles that
+        meet there). The string tools leave these alone, as they do a saved wireframe's corners; Move takes them.
+        None: not a TIN of plain triangles."""
+        import base64
+        import numpy as np
+        from ..core import tinwkb
+        P = tinwkb.points(g)
+        if P is None:
+            return None
+        nodes = tinwkb.unique_nodes(P[:, :3, :])
+        self.__dict__.setdefault("_tinNodes", {})[(ml.id(), int(fid))] = nodes
+        if self._ptXform(ml, False) is not None:
+            from ..core.crs import transform_xyz
+            nodes = transform_xyz(nodes, ml.crs(), QgsProject.instance().crs())
+        b64 = base64.b64encode(np.asarray(nodes, "<f8").tobytes()).decode("ascii")
+        return [{"id": f"n:{fid}", "b64": b64, "closed": False}]
+
+    def _tinNodeEdit(self, ev):
+        """A node of a QGIS wireframe layer dragged: every triangle that meets there follows. One undo step."""
+        from qgis.core import QgsGeometry, QgsPointXY
+        from ..core import tinwkb
+        ml = self._ptLayer()
+        if ml is None:
+            return
+        if ev["type"] != "vertexMoved":
+            self.plugin._msg("Wireframe nodes can be moved, not deleted (the triangles need them).",
+                             Qgis.MessageLevel.Warning, 6)
+            self._refreshEditItems()
+            return
+        fid, i = int(str(ev["id"])[2:]), int(ev["i"])
+        nodes = getattr(self, "_tinNodes", {}).get((ml.id(), fid))
+        x, y, z = (float(v) for v in ev["p"])
+        xf = self._ptXform(ml, True)
+        if xf is not None:
+            q = xf.transform(QgsPointXY(x, y))
+            x, y = q.x(), q.y()
+        try:
+            old = QgsGeometry(ml.getFeature(fid).geometry())
+            g = QgsGeometry(old)
+            if nodes is None or i >= len(nodes) or not tinwkb.move_node(g, nodes[i], (x, y, z)):
+                raise ValueError("that node has changed since - try again")
+            self._ptWrite(ml, geoms={fid: g})
+            nodes[i] = (x, y, z)                             # (the 3D view has it there already)
+            self._pushTriUndo(("point", ml.id(), "move", fid, old, {}))
+        except Exception as e:
+            self.plugin._msg(f"Edit not saved: {e}", Qgis.MessageLevel.Critical, 10)
+            self._refreshEditItems()
 
     def _pointItems(self):
         ml = self._ptLayer()
@@ -1862,6 +2048,10 @@ class ToolsMixin:
             for f in ml.getFeatures():
                 g = f.geometry()
                 if g is None or g.isNull():
+                    continue
+                tin = self._tinItems(ml, f.id(), g)
+                if tin is not None:
+                    out += tin
                     continue
                 for (part, ring), vs in self._rings(g).items():
                     pts = []
@@ -1943,7 +2133,13 @@ class ToolsMixin:
         return new
 
     def _ptRebuild(self, ml):
-        """Qgis2threejs draws the layer again (it doesn't follow edits by itself)."""
+        """Qgis2threejs draws the layer again (it doesn't follow edits by itself); a wireframe layer that QGeo 3D
+        draws itself (Qgis2threejs can't draw triangles) is redrawn from its edited triangles."""
+        hw = getattr(self, "hostedWf", None)
+        if hw is not None:
+            with contextlib.suppress(Exception):
+                if hw.isShown(ml.id()):
+                    hw.soon(ml.id())
         try:
             w = self.hook.window()
             L = w.settings.getLayer(ml.id()) if w is not None else None
@@ -1972,6 +2168,21 @@ class ToolsMixin:
         self.plugin._msg(f"{ml.name()}: point moved to {xyz[0]:.2f}, {xyz[1]:.2f}, RL {xyz[2]:.2f}"
                          + (" (coordinates in its fields too)" if ch else ""), Qgis.MessageLevel.Info, 5)
 
+    @staticmethod
+    def _deleteNode(g, vs, i, poly):
+        """Node i of a line part / ring (its vertices vs: [(number, point)]) taken out of g. A closed line stays
+        closed when its first node goes, and with only 2 nodes left it opens into a plain line."""
+        a, b = vs[0][1], vs[-1][1]
+        if poly or len(vs) < 4 or a.x() != b.x() or a.y() != b.y() or (a.is3D() and a.z() != b.z()):
+            return g.deleteVertex(vs[i][0])
+        last = len(vs) - 1
+        if last == 3:                                    # 3 nodes: this one and the repeated end go
+            out = {i, last} if 0 < i < last else {0, last}
+            return all([g.deleteVertex(vs[k][0]) for k in sorted(out, reverse=True)])
+        if 0 < i < last:
+            return g.deleteVertex(vs[i][0])
+        return g.moveVertex(vs[1][1], vs[last][0]) and g.deleteVertex(vs[0][0])
+
     def _geomVertexEdit(self, oid, op, i, p=None):
         """A vertex of a line / polygon layer moved, inserted (after segment i) or deleted."""
         from qgis.core import QgsGeometry, QgsPoint, QgsPointXY, QgsWkbTypes
@@ -1992,7 +2203,7 @@ class ToolsMixin:
                                      "line needs two points."), Qgis.MessageLevel.Warning, 6)
                     self._refreshEditItems()
                     return
-                done = g.deleteVertex(vs[int(i)][0])
+                done = self._deleteNode(g, vs, int(i), poly)
             else:
                 x, y, z = float(p[0]), float(p[1]), float(p[2])
                 xf = self._ptXform(ml, True)
@@ -2002,11 +2213,16 @@ class ToolsMixin:
                 pt = QgsPoint(x, y, z) if QgsWkbTypes.hasZ(ml.wkbType()) else QgsPoint(x, y)
                 if op == "move":
                     k = int(i)
-                    done = g.moveVertex(pt, vs[k][0])
-                    if done and poly and k in (0, len(vs) - 1):          # a ring's first / closing point: both
-                        vs2 = self._rings(g).get(key) or []
-                        other = vs2[-1][0] if k == 0 else vs2[0][0]
-                        g.moveVertex(pt, other)
+                    if self._isTinLayer(ml):
+                        # a wireframe node is shared by every triangle that meets there: all of their corners at
+                        # that point move together, or the triangles come apart
+                        done = self._moveSharedNode(g, vs[k][1], pt)
+                    else:
+                        done = g.moveVertex(pt, vs[k][0])
+                        if done and poly and k in (0, len(vs) - 1):      # a ring's first / closing point: both
+                            vs2 = self._rings(g).get(key) or []
+                            other = vs2[-1][0] if k == 0 else vs2[0][0]
+                            g.moveVertex(pt, other)
                 else:
                     done = g.insertVertex(pt, vs[int(i) + 1][0])
             if not done:
@@ -2016,6 +2232,70 @@ class ToolsMixin:
         except Exception as e:
             self.plugin._msg(f"Edit not saved: {e}", Qgis.MessageLevel.Critical, 10)
         self._refreshEditItems()
+
+    @staticmethod
+    def _isTinLayer(ml):
+        """A wireframe layer: triangles (TIN / polyhedral surface), whose corners are shared nodes."""
+        from qgis.core import QgsWkbTypes
+        try:
+            flat = QgsWkbTypes.flatType(ml.wkbType())
+            W = getattr(Qgis, "WkbType", QgsWkbTypes)
+            return flat in (W.TIN, W.PolyhedralSurface, W.Triangle)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _moveSharedNode(g, old, pt, tol=1e-6):
+        """Move every vertex of geometry g at the position of `old` (x, y and z, within tol) to pt. True if any."""
+        from ..core import tinwkb
+        if pt.is3D() and old.is3D():
+            done = tinwkb.move_node(g, (old.x(), old.y(), old.z()), (pt.x(), pt.y(), pt.z()), tol)
+            if done is not None:
+                return done
+        hits = []
+        n = g.constGet().nCoordinates()
+        for k in range(n):
+            v = g.vertexAt(k)
+            if abs(v.x() - old.x()) <= tol and abs(v.y() - old.y()) <= tol and \
+                    (not (v.is3D() and old.is3D()) or abs(v.z() - old.z()) <= tol):
+                hits.append(k)
+        done = False
+        for k in hits:
+            done = g.moveVertex(pt, k) or done
+        if done:
+            return True
+        # QGIS 3.44 can't number a TIN's vertices (vertexAt / moveVertex fail): rebuild it patch by patch
+        return ToolsMixin._moveSharedNodePatches(g, old, pt, tol)
+
+    @staticmethod
+    def _moveSharedNodePatches(g, old, pt, tol=1e-6):
+        from qgis.core import QgsPolyhedralSurface, QgsTriangle, QgsTriangulatedSurface
+        surf = g.constGet()
+        if not hasattr(surf, "numPatches"):
+            return False
+        tin = isinstance(surf, QgsTriangulatedSurface)
+        out = QgsTriangulatedSurface() if tin else QgsPolyhedralSurface()
+        moved = False
+        for pi in range(surf.numPatches()):
+            patch = surf.patchN(pi)
+            ring = patch.exteriorRing() if patch is not None else None
+            pts = [q.clone() for q in ring.points()] if ring is not None else []
+            for j, v in enumerate(pts):
+                if abs(v.x() - old.x()) <= tol and abs(v.y() - old.y()) <= tol and \
+                        (not (v.is3D() and old.is3D()) or abs(v.z() - old.z()) <= tol):
+                    pts[j] = pt.clone()
+                    moved = True
+            if tin and len(pts) >= 3:
+                out.addPatch(QgsTriangle(pts[0], pts[1], pts[2]))
+            else:
+                np_ = patch.clone()
+                if ring is not None:
+                    from qgis.core import QgsLineString
+                    np_.setExteriorRing(QgsLineString(pts))
+                out.addPatch(np_)
+        if moved:
+            g.set(out)
+        return moved
 
     def _gPts(self, oid):
         """(points in the project CRS (n, 3), closed) of a GeoPackage line part / polygon ring 'g:fid:part:ring'."""

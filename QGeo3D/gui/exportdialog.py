@@ -114,7 +114,14 @@ class ExportDialog(QDialog):
                  "dm_wf": "Writes <name>pt.dm and <name>tr.dm (extended precision).",
                  "sp_dtm": "Writes <name>.dtm and the <name>.str holding its points.",
                  "dm_bm": "IJK from a parent cell of the largest block size; origin at the lower corner.",
-                 "csv": "Plain table - importable by Vulcan, Leapfrog, Surpac, Deswik and Excel."}
+                 "csv": "Plain table - importable by Vulcan, Leapfrog, Surpac, Deswik and Excel.",
+                 "shp": "For ArcGIS Pro / ArcMap and any GIS: keeps Z. Field names are cut to 10 characters.",
+                 "fgdb": "A .gdb folder for ArcGIS Pro / ArcMap: keeps Z and full field names. Exporting into one "
+                         "that exists adds a layer (a layer of the same name is replaced).",
+                 "tab": "For MapInfo Pro. MapInfo holds no Z: heights go into RL fields (wireframes as plan "
+                        "outlines). For full 3D in MapInfo Pro 2019+, use Shapefile or a GeoPackage.",
+                 "mif": "MapInfo interchange (.mif + .mid). No Z: heights go into RL fields (wireframes as plan "
+                        "outlines)."}
         self.lblNote.setText(notes.get(key, ""))
 
     def _browse(self):
@@ -140,7 +147,7 @@ class ExportDialog(QDialog):
             from .odaprompt import ensure
             if ensure(self) is None:
                 return
-        if os.path.exists(p) and key != "tridb" and QMessageBox.question(
+        if os.path.exists(p) and key not in ("tridb", "fgdb") and QMessageBox.question(
                 self, "Export", f"{os.path.basename(p)} exists. Overwrite?") != QMessageBox.StandardButton.Yes:
             return
         QSettings().setValue(KEY_DIR, os.path.dirname(p))

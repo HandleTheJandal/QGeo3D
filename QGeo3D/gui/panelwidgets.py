@@ -208,6 +208,9 @@ class PathLabel(QLabel):
     def text(self):
         return self._full
 
+    def minimumSizeHint(self):
+        return QSize(40, super().minimumSizeHint().height())
+
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
         self._elide()
@@ -215,6 +218,39 @@ class PathLabel(QLabel):
     def _elide(self):
         fm = self.fontMetrics()
         super().setText(fm.elidedText(self._full, Qt.TextElideMode.ElideMiddle, max(40, self.width() - 4)))
+
+
+def fit_combos(root, chars=10):
+    """Drop-downs under `root` may shrink with the panel: by default Qt sizes one to its longest item (a long
+    layer or raster name), which made the whole panel wider than its window and pushed buttons off its right
+    edge. Each keeps room for `chars` characters (or the length it was given), shows its full text as a
+    tooltip, and its open list stays wide enough to read the items in full."""
+    from qgis.PyQt.QtWidgets import QComboBox
+    if root is None:
+        return
+    for cb in ([root] if isinstance(root, QComboBox) else []) + root.findChildren(QComboBox):
+        if cb.property("qgeoFit"):
+            continue
+        cb.setProperty("qgeoFit", True)
+        cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        if cb.minimumContentsLength() == 0:
+            cb.setMinimumContentsLength(chars)
+        sp = cb.sizePolicy()
+        sp.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
+        cb.setSizePolicy(sp)
+        own_tip = bool(cb.toolTip())
+
+        def _tip(*_a, c=cb, own=own_tip):
+            if not own:
+                c.setToolTip(c.currentText())
+        cb.currentIndexChanged.connect(_tip)
+        _tip()
+        view = cb.view()
+        if view is not None:
+            fm = cb.fontMetrics()
+            widest = max([fm.horizontalAdvance(cb.itemText(i)) for i in range(cb.count())] or [0])
+            view.setMinimumWidth(min(widest + 48, 900))
+            view.setTextElideMode(Qt.TextElideMode.ElideNone)
 
 
 def hint(text=""):

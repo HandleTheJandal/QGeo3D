@@ -233,6 +233,7 @@ class QGeo3DPlugin:
         hm.addAction("Questions and ideas (GitHub Discussions)…", lambda: _help.open_url(_help.DISCUSSIONS))
         self.actReport = hm.addAction("Report a problem…", lambda: self._report())
         hm.addSeparator()
+        hm.addAction(_theme_icon("/mActionHelpContents.svg"), "Handbook…", lambda: _help.open_handbook(mw))
         hm.addAction("Shortcut keys…", lambda: setattr(self, "_helpDlg", _help.show_shortcuts(mw)))
         hm.addAction("User guide (README on GitHub)…", lambda: _help.open_url(_help.GUIDE))
         hm.addAction("About QGeo 3D…", lambda: setattr(self, "_helpDlg", _help.show_about(mw)))
@@ -1484,6 +1485,7 @@ class QGeo3DPlugin:
             from .core import q2tpatch
             q2tpatch.apply_flat()                # rasters that aren't elevations: flat at an RL
             q2tpatch.apply_dem_cache()           # heights on a DEM read once, not at every rebuild
+            q2tpatch.apply_view_drops()          # files dropped on the 3D view reach QGIS (Qgis2threejs 3.3)
             done = q2tpatch.apply()
             if not done:
                 return

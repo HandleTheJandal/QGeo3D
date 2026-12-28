@@ -364,6 +364,8 @@ class ViewerToolbar:
                     d.openMicromineDialog)
         m.addAction("Open Mining Format (.omf) / Leapfrog mesh (.msh)…", d.openOmfDialog)
         m.addAction("Other 3D files (.ts .pl .vs .vo / .stl .ply .off / .xyz / .dwg)…", d.openOtherDialog)
+        m.addAction("GIS files: Shapefile / MapInfo .tab .mif / GeoPackage…", d.openGisDialog)
+        m.addAction("ArcGIS File Geodatabase (.gdb folder)…", d.openFgdbDialog)
         m.addAction("Drillholes: active layer as snap targets", d.useDrillLayer)
         m.addAction("Drillholes: load Micromine database (.DHDB)…", d.loadDhdbDialog)
         m.addAction("Drillholes from CSV / Excel (collars, surveys, intervals)…", lambda: d.tableDrillholesDialog())
@@ -377,7 +379,8 @@ class ViewerToolbar:
         tb.addWidget(add)
         self.aExport = self._act("export", "Export…", lambda: d.exportDialog(),
                                  tip="Export a wireframe, block model or GeoPackage / QGIS layer as Micromine, "
-                                     "Datamine, Surpac, DXF, OBJ, CSV, Leapfrog or OMF")
+                                     "Datamine, Surpac, DXF, OBJ, CSV, Leapfrog, OMF, Shapefile, ArcGIS File "
+                                     "Geodatabase or MapInfo")
         # (the grade-tonnage report is on the block model's right-click menu and in the Blocks tab)
         self._act("pdf", "Section plot (PDF)…", d.sectionPlotDialog,
                   tip="The 3D view with title block and legend on a print layout, saved as PDF")
@@ -577,7 +580,28 @@ class ViewerToolbar:
             pass
         sig.connect(self._viewDropped)
         self._dropSig = sig
-        # ...but Qgis2threejs 3.3's separate view process never sends drops, so catch them ourselves
+        # Qgis2threejs 3.3's separate view process doesn't send drops itself: QGeo 3D starts it with a hook
+        # (core/q2tpatch.apply_view_drops) that sends each drop back as an event
+        self._dropEv = None
+        srv = getattr(wv, "socketServer", None)
+        if srv is not None:
+            from ..core import q2tpatch
+
+            def _event(method, params, payload):
+                if method == q2tpatch.DROP_EVENT:
+                    from qgis.PyQt.QtCore import QUrl
+                    urls = [QUrl.fromLocalFile(p) for p in (params or {}).get("paths", []) if p]
+                    # after this returns, never from here: the event is handed over in the middle of reading the
+                    # view's socket, and until that is done the view can't answer - the file was read, but its
+                    # wireframe never drawn (nobody could say the scene was ready)
+                    QTimer.singleShot(0, lambda: self._viewDropped(urls))
+
+            with contextlib.suppress(Exception):
+                srv.eventReceived.connect(_event)
+                self._dropEv = (srv, _event)
+            if q2tpatch.view_drops_on(wv) or (q2tpatch.apply_view_drops() and getattr(wv, "viewProcess", 1) is None):
+                return                                   # drops arrive as events: no catcher needed
+        # a view process started before the hook (QGeo 3D loaded with the 3D window open): catch drops ourselves
         cont = getattr(self.w.ui, "webViewContainer", None)
         if cont is not None:
             from .dropper import ViewDropCatcher
@@ -682,6 +706,10 @@ class ViewerToolbar:
             if getattr(self, "_dropSig", None) is not None:
                 self._dropSig.disconnect(self._viewDropped)
                 self._dropSig.connect(self.w.fileDropped)
+            ev = getattr(self, "_dropEv", None)
+            if ev is not None:
+                self._dropEv = None
+                ev[0].eventReceived.disconnect(ev[1])
         except (RuntimeError, TypeError):
             pass
         # (the in-view button bar is NOT switched back on here: this runs when the plugin reloads or the window is

@@ -29,9 +29,17 @@ TIN_NEW = "v_func(fv[i], fv[i + 1], fv[i + 2])"
 FEAT_OLD = """        for f in self.mapLayer.getFeatures(request or QgsFeatureRequest()):
             # geometry
 """
-FEAT_NEW = """        for f in self.mapLayer.getFeatures(request or QgsFeatureRequest()):
+FEAT_NEW = """        try:
+            # (QGeo 3D) the render context gets the layer's scope, as on QGIS's own map: rule and expression
+            # styles that use layer variables or aggregates then decide as they do there
+            from qgis.core import QgsExpressionContextUtils as _QECU
+            self.renderContext.expressionContext().appendScopes(_QECU.globalProjectLayerScopes(self.mapLayer))
+        except Exception:
+            pass
+        for f in self.mapLayer.getFeatures(request or QgsFeatureRequest()):
             # not drawn in QGIS (unticked category / range, no matching rule): not in 3D either (QGeo 3D)
             try:
+                self.renderContext.expressionContext().setFeature(f)
                 if not self.renderer.willRenderFeature(f, self.renderContext):
                     continue
             except Exception:
@@ -296,3 +304,61 @@ def remove_dem_cache():
             cls.readValue = cls._qgeo3d_orig_readValue
             setattr(cls, MARK + "dem", False)
     clear_dem_cache()
+
+
+# ------------------------------------------------------------------ files dropped on the 3D view (Qgis2threejs 3.3)
+# Qgis2threejs 3.3 on QGIS 4 draws the view in a separate process. That process receives the drop
+# (Q3DWebEngineView.dropEvent emits fileDropped) but never sends it to QGIS ("TODO: fileDropped" in
+# gui/webview/app.py). The view process is started with the same app module, plus this hook, which passes
+# each drop back to QGIS as a "qgeo_drop" event; the 3D window's toolbar opens the files. Qgis2threejs's
+# files are not changed.
+DROP_EVENT = "qgeo_drop"
+_VIEW_APP = "Qgis2threejs.gui.webview.app"
+_VIEW_CODE = ("import " + _VIEW_APP + " as A;o=A.WebView.__init__;"
+              "A.WebView.__init__=lambda s,*a,**k:(o(s,*a,**k),s.fileDropped.connect("
+              "lambda u,s=s:s.socketClient.sendEvent('" + DROP_EVENT + "',"
+              "{'paths':[x.toLocalFile() for x in u if x.isLocalFile()]})))[0];A.main()")
+
+
+def view_drop_args(args):
+    """The view process's arguments with the drop hook: "-m <app>" becomes "-c <app + hook>"."""
+    args = list(args)
+    for i in range(len(args) - 1):
+        if args[i] == "-m" and args[i + 1] == _VIEW_APP:
+            args[i:i + 2] = ["-c", _VIEW_CODE]
+            break
+    return args
+
+
+def apply_view_drops():
+    """Start Qgis2threejs 3.x view processes with the drop hook. True when in place (False on 2.x, where the
+    view is in QGIS and drops already arrive)."""
+    try:
+        from Qgis2threejs.gui.webview import webviewproxy as wp
+    except Exception:
+        return False
+    if getattr(wp, MARK + "drops", False):
+        return True
+    base = getattr(wp, "QProcess", None)
+    if base is None:
+        return False
+
+    class DropHookProcess(base):
+        def start(self, program, arguments=None, *rest):
+            if arguments is None:
+                return base.start(self, program, *rest)
+            return base.start(self, program, view_drop_args(arguments), *rest)
+
+    wp._qgeo3d_QProcess = base
+    wp.QProcess = DropHookProcess
+    setattr(wp, MARK + "drops", True)
+    return True
+
+
+def view_drops_on(webview):
+    """True when this 3D window's view process was started with the drop hook."""
+    proc = getattr(webview, "viewProcess", None)
+    try:
+        return proc is not None and "-c" in list(proc.arguments())
+    except Exception:
+        return False

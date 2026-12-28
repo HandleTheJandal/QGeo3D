@@ -968,11 +968,74 @@ def _tilings(a, b, closed, ia0, ib0):
     return cands
 
 
+def _ring_costs(a, b, rev):
+    """The least tiling area between rings a and b for every start point of b (as _tile_dp gives, without the
+    tiling itself), all starts at once. rev: b walked backwards."""
+    from numpy.lib.stride_tricks import sliding_window_view
+    if rev:
+        b = b[::-1]
+    n, m = len(a), len(b)
+    A, B = np.vstack([a, a[:1]]), np.vstack([b, b[:1]])
+    ca = _tri_area(A[:-1, None, :], A[1:, None, :], b[None, :, :])          # (n, m): step along a at b_j
+    cb = _tri_area(A[:, None, :], B[None, :-1, :], B[None, 1:, :])          # (n + 1, m): b_j -> b_j+1 at a_i
+    cols = np.arange(2 * m) % m
+    K = np.zeros((n + 1, 2 * m + 1))
+    np.cumsum(cb[:, cols], axis=1, out=K[:, 1:])
+    C = None
+    for i in range(n + 1):
+        S = sliding_window_view(K[i], m + 1)[:m] - K[i, :m, None]           # (starts, m + 1)
+        if i == 0:
+            C = S
+            continue
+        top = C + sliding_window_view(ca[i - 1][cols], m + 1)[:m] - S if m > 1 else C + ca[i - 1][0] - S
+        C = S + np.minimum.accumulate(top, axis=1)
+    return C[:, -1]
+
+
+def iter_tilings(a, b, closed, ia0=0, ib0=0):
+    """tilings() one at a time, cheapest first, each worked out only when it is asked for (the first is nearly
+    always the one used; two outlines of 200 points have 800). Same order: a tiling chosen by shape (the centred
+    and scaled measure) can't have less real area than the best one from the same start point, so it is measured
+    when that one's turn comes."""
+    if not closed:
+        yield from tilings(a, b, closed, ia0, ib0)
+        return
+    import heapq
+    n, m = len(a), len(b)
+    ia = [ia0 + k for k in range(n)]
+    na, nb = _normalised(a), _normalised(b)
+
+    def build(p, q, rev, s):
+        order = list(range(m))[::-1] if rev else list(range(m))
+        idx = order[s:] + order[:s]
+        cost, steps = _tile_dp(p, q[idx], True)
+        return cost, _steps_to_tris(steps, ia, [ib0 + k for k in idx], n, m, True)
+    heap, seen, c = [], set(), 0
+    for rev in (False, True):
+        for s, cost in enumerate(_ring_costs(a, b, rev).tolist()):
+            heap.append((cost, 0, c, rev, s, None))
+            heap.append((cost, 1, c, rev, s, None))
+            c += 1
+    heapq.heapify(heap)
+    while heap:
+        cost, shape, c, rev, s, tris = heapq.heappop(heap)
+        if tris is None:
+            if shape:
+                tris = build(na, nb, rev, s)[1]
+                heapq.heappush(heap, (max(cost, _area_of(a, b, ia0, ib0, tris)), 1, c, rev, s, tris))
+                continue
+            cost, tris = build(a, b, rev, s)
+        k = tuple(sorted(tris))
+        if k not in seen:
+            seen.add(k)
+            yield cost, tris
+
+
 def link_best(a, b, closed, ia0, ib0, V, others=(), tries=None):
     """The cheapest tiling between a and b whose triangles cross neither each other nor the triangles in
     'others' (the wireframe so far). V: all vertices (global indices). Returns (triangles, clean)."""
     from .crossings import crossing_pairs
-    cands = tilings(a, b, closed, ia0, ib0)
+    first = None
     others = [tuple(t) for t in others]
     if others:                                   # only what is near this link can cross it
         lo, hi = np.minimum(a.min(axis=0), b.min(axis=0)), np.maximum(a.max(axis=0), b.max(axis=0))
@@ -980,14 +1043,18 @@ def link_best(a, b, closed, ia0, ib0, V, others=(), tries=None):
         Ot = np.asarray(V, float)[np.array(others, np.int64)]
         near = np.all((Ot.max(axis=1) >= lo - pad) & (Ot.min(axis=1) <= hi + pad), axis=1)
         others = [t for t, k in zip(others, near) if k]
-    for cost, tris in (cands[:tries] if tries else cands):
+    for k, (_cost, tris) in enumerate(iter_tilings(a, b, closed, ia0, ib0)):
+        if tries and k >= tries:
+            break
+        if first is None:
+            first = tris
         if not tris:
             continue
         F = np.array(tris + others, np.int64)
         P = crossing_pairs(V, F)
         if not len(P) or not (P < len(tris)).any():      # nothing crossing that involves the new link
             return tris, True
-    return (cands[0][1] if cands else []), False
+    return (first or []), False
 
 
 def cap_normals(ring, toward=None):

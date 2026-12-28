@@ -277,6 +277,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             QTimer.singleShot(0, lambda: self._q2tAddNew(ids))        # into the open 3D window's list
         self._onLayersAdded = _added
         QgsProject.instance().layersAdded.connect(self._onLayersAdded)
+        QTimer.singleShot(0, lambda: P.fit_combos(self))      # every drop-down shrinks with the panel
         QgsProject.instance().layersWillBeRemoved.connect(self._q2tDropGone)     # ... and out of it
         self.hook.itemsChanged.connect(self._updateHud)
 
@@ -386,7 +387,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                                 "Snapping applies; Esc cancels.")
         self.bDraw3D.toggled.connect(self.drawSection3D)
         bClr = P.tool("delete", "Clear the section", self.clearSection)
-        sSec.add(P.hrow(self.bDraw, self.bDraw3D, bSel, None, bClr))
+        sSec.add(P.flow(self.bDraw, self.bDraw3D, bSel, bClr))          # (wraps in a narrow panel)
         self.cbSecKind = QComboBox()
         self.cbSecKind.addItem(P.icon("section"), "Vertical", "vertical")
         self.cbSecKind.addItem(P.icon("plan"), "Horizontal (level plan)", "horizontal")
@@ -456,7 +457,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         bFwd.setToolTip("Move the section away from the viewer by one step")
         bFwd.clicked.connect(lambda: self.step(+1))
         bLook = self.bSecLook = QPushButton(P.icon("look"), "Look along")
-        bLook.setToolTip("Turn the 3D view to look along the section")
+        bLook.setToolTip("Turn the 3D view to look along the section, keeping the zoom and orbit point - click "
+                         "again for the other side")
         bLook.clicked.connect(lambda: self.lookSection())
         sSec.add(P.hrow(bBack, self.lblOffset, bFwd, bLook, stretch_at=1))
 
@@ -466,7 +468,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self.cbEnds = QCheckBox("Limit to line ends")
         self.cbEnds.toggled.connect(self._update)
         self.cbFrame = QCheckBox("Section frame")
-        self.cbFrame.setChecked(True)
+        from qgis.PyQt.QtCore import QSettings as _QSf
+        self.cbFrame.setChecked(str(_QSf().value("/QGeo3D/sectionFrame", "true")).lower() in ("true", "1"))
+        self.cbFrame.toggled.connect(lambda on: _QSf().setValue("/QGeo3D/sectionFrame", bool(on)))   # (kept)
         self.cbFrame.toggled.connect(self._update)
         sSec.add(P.hrow(self.cbClip, self.cbFrame, None))
         sSec.add(P.hrow(self.cbEnds, None))
@@ -548,6 +552,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self.spBmShrink.valueChanged.connect(self._bmShrinkChanged)
         f = QFormLayout()
         f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        f.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)       # (labels above the fields when narrow)
         tBmCol = P.tool("/symbology.svg", "Colours…: edit the colour classes, load or save a QGIS style (.qml), "
                         "or take the style of the block-centre layer in QGIS", self.bmStyleDialog, text="Colours…")
         f.addRow("Colour by", P.hrow(self.cbBmField, tBmCol, stretch_at=0))
@@ -643,9 +648,11 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                                  "Press S in the 3D view to toggle it.")
         self.cbSnapOn.toggled.connect(lambda on: self.hook.js(f"window.Q2T4 && Q2T4.toggleSnap({'true' if on else 'false'})"))
         self.cbSnapMode = QComboBox()
-        for k, lab, tip in (("all", "All", "Vertices first, then surfaces, then the section plane (the ticks below apply)"),
+        for k, lab, tip in (("all", "All", "Vertices first, then lines, then surfaces, then the section plane (the ticks "
+                                    "below apply)"),
                             ("node", "Nodes", "Vertices only: string and wireframe vertices, drillhole interval ends"),
-                            ("string", "String lines", "Anywhere along a string line (vertices included)"),
+                            ("string", "Lines", "String vertices, else anywhere along a line - strings and QGIS line "
+                                                 "layers"),
                             ("surface", "Surfaces", "Surfaces only: wireframes, DEM, Qgis2threejs layers")):
             self.cbSnapMode.addItem(lab, k)
             self.cbSnapMode.setItemData(self.cbSnapMode.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
@@ -666,7 +673,10 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self.cbSnapSurf = QCheckBox("Surfaces")
         self.cbSnapDh = QCheckBox("Drillholes")
         self.cbSnapStr = QCheckBox("String vertices")
-        for cb in (self.cbSnapSec, self.cbSnapSurf, self.cbSnapDh, self.cbSnapStr):
+        self.cbSnapLine = QCheckBox("Lines")
+        self.cbSnapLine.setToolTip("Anywhere along a line - strings and QGIS line layers - when no vertex is within "
+                                   "reach (vertices still come first)")
+        for cb in (self.cbSnapSec, self.cbSnapSurf, self.cbSnapDh, self.cbSnapStr, self.cbSnapLine):
             cb.setChecked(True)
             cb.toggled.connect(self._snapChanged)
         self.cbSnapSurf.setToolTip("DEM / wireframes / Q2T layers (inside the section). With a section active, "
@@ -679,6 +689,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         grid.addWidget(self.cbSnapSurf, 0, 2)
         grid.addWidget(self.cbSnapDh, 1, 1)
         grid.addWidget(self.cbSnapSec, 1, 2)
+        grid.addWidget(self.cbSnapLine, 2, 1)
         grid.setColumnStretch(3, 1)
         sSnap.add(self.wSnapKinds)
         self.cbSnapOn.toggled.connect(self._snapUi)
@@ -692,18 +703,21 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self.strToolButtons = {}
         # shortcut keys (in the 3D view and this panel): the key's letter is underlined on the button
         for mode, ic, text, tip in (
-                ("select", "select", "Se\u0332lect", "Select (E): click a string or a wireframe triangle to select it · Shift+click adds / "
-                                                    "removes · drag a box on empty space · Delete deletes the selected "
-                                                    "strings. Selection follows the Wireframing list and the QGIS "
+                ("select", "select", "Se\u0332lect", "Select (E): click a string or a wireframe triangle to select it, or a node to pick "
+                                                    "that node · Shift+click adds / removes · drag a box on empty space "
+                                                    "· Delete deletes the picked nodes, else the selected strings. Selection follows the Wireframing list and the QGIS "
                                                     "strings layer."),
                 ("move", "editv", "M\u0332ove", "Move (M): drag vertices of strings (and of a wireframe selected in "
-                                                "Objects); Delete removes the vertex under the cursor"),
+                                                "Objects); Delete removes the node under the cursor"),
                 ("insert", "/mActionAddNodesItem.svg", "I\u0332nsert",
                  "Insert (I): click on a string segment to add a point there"),
                 ("cut", "string_cut", "Cu\u0332t", "Cut (U): click a vertex or segment: an open string splits in two "
                                                   "there; a closed outline opens (the clicked segment is removed)"),
                 ("copy", "/mActionEditCopy.svg", "C\u0332opy",
-                 "Copy (C): click a string to duplicate it (asks for an offset)")):
+                 "Copy (C): click a string to duplicate it (asks for an offset)"),
+                ("delnode", "/mActionDeleteSelected.svg", "Delete n\u0332ode",
+                 "Delete node (N): click a node of a string to remove it (a string keeps at least 2 points; a "
+                 "closed outline down to its last 2 opens into a line). Or pick nodes with Select and press Delete. Ctrl+Z puts it back.")):
             b = QPushButton(P.icon(ic), text)            # same style as Link selected / Link one by one / Close end
             b.setToolTip(tip)
             b.setCheckable(True)
@@ -725,12 +739,13 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         gEd.setContentsMargins(0, 0, 0, 0)
         gEd.setHorizontalSpacing(4)
         gEd.setVerticalSpacing(4)
-        for i, b in enumerate(list(self.strToolButtons.values()) + [tClose]):
+        edButtons = list(self.strToolButtons.values()) + [tClose]
+        for i, b in enumerate(edButtons):
             b.setSizePolicy(_QSP.Policy.Ignored, _QSP.Policy.Fixed)
             b.setMinimumWidth(60)
             gEd.addWidget(b, i // 3, i % 3)
         bUnsel.setSizePolicy(_QSP.Policy.Ignored, _QSP.Policy.Fixed)
-        gEd.addWidget(bUnsel, 2, 0, 1, 3)
+        gEd.addWidget(bUnsel, (len(edButtons) + 2) // 3, 0, 1, 3)       # (the row under the tools)
         for c in range(3):
             gEd.setColumnStretch(c, 1)
         sEd.add(gEd)
@@ -741,7 +756,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             from qgis.PyQt.QtWidgets import QShortcut              # Qt5
         self._toolKeys = []
         for key, tool in (("D", "digitise"), ("E", "select"), ("M", "move"), ("I", "insert"), ("U", "cut"),
-                          ("C", "copy"), ("O", "close")):
+                          ("C", "copy"), ("O", "close"), ("N", "delnode")):
             sc = QShortcut(QKeySequence(key), self)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             sc.activated.connect(lambda t=tool: self.editToolKey(t))
@@ -806,7 +821,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         tWfRem = P.tool("/mActionRemoveLayer.svg", "Remove the wireframes selected in this box from the 3D view - "
                         "asks whether to delete them from their GeoPackage too", self._removeSelectedWireframes)
         self.bValidate = QPushButton(P.icon("wf_validate"), "Validate")
-        self.bValidate.setToolTip("Check the wireframes (the one picked in the layer list, else all): open edges, "
+        self.bValidate.setToolTip("Check the wireframe picked in Into (only that one): open edges, "
                                   "edges on 3+ triangles, crossing triangles, winding, inside-out, zero-area / "
                                   "duplicate triangles, unjoined corners, separate pieces - with Show problems and "
                                   "Repair")
@@ -838,6 +853,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                              "active. Click a wireframe in the list to make it active.")
         self.cbWf.addItem("New wireframe", None)
         self.cbWf.currentIndexChanged.connect(lambda *_: self._targetLabel())
+        self.cbWf.currentIndexChanged.connect(self._wfPicked)        # (remembered; the tools rechecked at once)
         sWf.add(P.hrow(QLabel("Into"), self.cbWf, stretch_at=1))
         self.bTri = QPushButton(P.icon("wf_tri_add"), "Add triangles")
         self.bTri.setCheckable(True)
@@ -1017,7 +1033,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self.bQuery.toggled.connect(self._toggleQuery)
         self.bQSel = P.tool("select", "Select the queried feature in QGIS", self._querySelect, text="Select in QGIS")
         self.bQZoom = P.tool("orbit", "Make the queried point the 3D orbit centre", self._queryZoom, text="Orbit here")
-        sec.add(P.hrow(self.bQuery, None, self.bQSel, self.bQZoom))
+        sec.add(P.flow(self.bQuery, self.bQSel, self.bQZoom))         # (wraps in a narrow panel)
         self.cbQScope = QComboBox()
         for label, data in self.QUERY_SCOPES:
             self.cbQScope.addItem(label, data)
@@ -1381,7 +1397,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             self.hook.setOverlayVisible(key, on)
 
     def editToolKey(self, tool):
-        """Shortcut keys E / M / I / U / C / O (3D view or panel): Select / Move / Insert / Cut / Copy on or off,
+        """Shortcut keys E / M / I / U / C / N / O (3D view or panel): Select / Move / Insert / Cut / Copy / Delete
+        node on or off,
         Close the selected strings."""
         if tool == "close":
             self.closeSelectedStrings()
@@ -2541,8 +2558,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         from qgis.core import QgsCoordinateReferenceSystem, QgsLayerTreeGroup
         from qgis.PyQt.QtWidgets import QComboBox as _CB, QDialog, QDialogButtonBox, QLabel
         from ..core import gdbfile, readonly
-        if os.path.isdir(path):                          # a file geodatabase: QGIS reads it
-            return self.plugin.iface.addVectorLayer(path, os.path.basename(path), "ogr")
+        if os.path.isdir(path):                          # an ArcGIS File Geodatabase: its layers, as any GIS file
+            return self.openVectorFile(path)
         if not gdbfile.available():
             self.plugin._msg(gdbfile.INSTALL, Qgis.MessageLevel.Warning, 15)
             return None
@@ -2874,7 +2891,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                     self.openOmf(p)
                 elif e in (".las", ".laz"):
                     self.loadPointCloud(p)
-                elif e in (".gpkg", ".shp"):
+                elif e in (".gpkg", ".shp", ".tab", ".mif"):
                     self.openVectorFile(p)
                 elif e == ".msh" or e in (".mod", ".sus", ".den"):
                     from ..core import ubc                 # UBC-GIF inversion voxels -> block model
@@ -2900,7 +2917,10 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 elif e == ".grd":
                     self.loadGrid(p)
                 elif e == ".gdb":
-                    self.loadGdb(p)
+                    if os.path.isdir(p):                 # an ArcGIS File Geodatabase (a folder)
+                        self.openVectorFile(p)
+                    else:                                # a line database (a file)
+                        self.loadGdb(p)
             except Exception as ex:
                 self.plugin._msg(f"Could not open {os.path.basename(p)}: {ex}", Qgis.MessageLevel.Critical, 10)
         if tables:
@@ -2927,8 +2947,34 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             QSettings().setValue("/QGeo3D/otherDir", os.path.dirname(paths[0]))
             self.openDropped(paths)
 
+    GIS_FILTER = ("GIS files (*.shp *.SHP *.tab *.TAB *.mif *.MIF *.gpkg *.GPKG);;Shapefile (*.shp *.SHP);;"
+                  "MapInfo (*.tab *.TAB *.mif *.MIF);;GeoPackage (*.gpkg *.GPKG);;All files (*)")
+
+    def openGisDialog(self):
+        """Shapefiles, MapInfo .tab / .mif and GeoPackages: opened as they are (openVectorFile)."""
+        from qgis.PyQt.QtCore import QSettings
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open GIS files", QSettings().value("/QGeo3D/gisDir", ""),
+                                                self.GIS_FILTER)
+        if paths:
+            QSettings().setValue("/QGeo3D/gisDir", os.path.dirname(paths[0]))
+            self.openDropped(paths)
+
+    def openFgdbDialog(self):
+        """An ArcGIS File Geodatabase: a folder named <name>.gdb."""
+        from qgis.PyQt.QtCore import QSettings
+        p = QFileDialog.getExistingDirectory(self, "Open an ArcGIS File Geodatabase (the .gdb folder)",
+                                             QSettings().value("/QGeo3D/gisDir", ""))
+        if not p:
+            return
+        if not p.lower().rstrip("/\\").endswith(".gdb"):
+            self.plugin._msg("Pick the folder whose name ends in .gdb (the File Geodatabase itself).",
+                             Qgis.MessageLevel.Warning, 8)
+            return
+        QSettings().setValue("/QGeo3D/gisDir", os.path.dirname(p.rstrip("/\\")))
+        self.openVectorFile(p)
+
     def openDwg(self, path, crs=None):
-        """A .dwg drawing: converted to DXF with the free ODA File Converter (in a temporary folder), then read as
+        """A .dwg drawing: converted to DXF with the ODA File Converter (in a temporary folder), then read as
         any DXF. The import keeps the .dwg as its source, so a CRS change converts it again."""
         import hashlib
         import tempfile
@@ -3011,7 +3057,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 if kind == "wireframe" and not len(data.triangles):
                     raise ValueError("the layer has no polygon / TIN faces")
             name = cfg["label"].split(":", 1)[-1].split("·")[0].strip()
-            msg = W.export(kind, cfg["fmt"], cfg["path"], data, fields, name=name)
+            msg = W.export(kind, cfg["fmt"], cfg["path"], data, fields, name=name, crs=crs)
         except Exception as e:
             self.plugin._msg(f"Export failed: {e}", Qgis.MessageLevel.Critical, 12)
             return None
@@ -3700,6 +3746,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         """Layer menu ▸ Editable: QGIS's edit mode (on = stop editing; QGIS asks to save / discard)."""
         from ..core import lock
         if not on and not lock.can_unlock(ml):
+            why = lock.why_not(ml)
+            if why:
+                self.plugin._msg(f"{ml.name()}: can't switch editing on - {why}", Qgis.MessageLevel.Warning, 10)
             return
         lock.set_locked(ml, on, self.iface)
         self._editModeChanged(ml.id())
@@ -3788,6 +3837,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         """The highlight, the Layer tab's header and tools follow the active layer."""
         from . import lockicons
         a = self.activeEdit()
+        if a not in (None, "store"):
+            with contextlib.suppress(Exception):
+                self._wfIntoForLayer(a)
         lockicons.ACTIVE = self.activeEditLayer().id() if a not in (None, "store") else (
             [ml.id() for ml in QgsProject.instance().mapLayers().values()
              if isinstance(ml, QgsVectorLayer) and self._activeKey(ml) == "store"] if a == "store" else None)
@@ -3827,7 +3879,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
 
     def _editModeChanged(self, lid):
         """A layer's QGIS edit mode switched (here or in QGIS): switched on, it becomes the active layer; the
-        active layer switched off, there is none until another is picked or switched on."""
+        active layer switched off, there is none until another is picked or switched on. (Decided 27 Dec 2026: no
+        fallback to the strings file, even with its pencil on - edits never go to a layer nobody picked.)"""
         if getattr(self, "_dead", False):
             return
         if lid == "store":
@@ -4638,7 +4691,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(4)
         cbF = QComboBox()
-        cbF.setMinimumWidth(110)
+        cbF.setMinimumWidth(70)
         cbF.setToolTip("Field to filter on - any numeric field, not only the one the blocks are coloured by")
         cbO = QComboBox()
         for label, o in self.BM_OPS:
@@ -4648,6 +4701,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         sp.setRange(-1e12, 1e12)
         sp.setDecimals(3)
         sp.setValue(float(value))
+        sp.setMinimumWidth(70)                       # (its range would otherwise ask for room for 13 digits)
         sp.setToolTip("Only blocks whose field passes this are shown (blocks with no value in the field are not)")
         if first:
             b = _pw.tool("/symbologyAdd.svg", "Add another filter - blocks must pass every row",
@@ -5136,7 +5190,8 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         self.bSecLook.setIcon(_pw.icon("plan" if hz else "look"))
         self.bSecLook.setText("Look down" if hz else "Look along")
         self.bSecLook.setToolTip("Turn the 3D view to plan, looking down on the level" if hz else
-                                 "Turn the 3D view to look along the section")
+                                 "Turn the 3D view to look along the section, keeping the zoom and orbit "
+                                 "point - click again for the other side")
 
     def setSection(self, a, b, look=True):
         self.baseSection = Section(a, b, self.spWidth.value())
@@ -5191,15 +5246,13 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             self.spRL.blockSignals(True)
             self.spRL.setValue(self.spRL.value() + d)
             self.spRL.blockSignals(False)
-            self._update()
-            self.hook.js(f"window.Q2T4 && Q2T4.shiftLevel && Q2T4.shiftLevel({d})")   # keep the view on the level
+            self._update()                          # (the camera and orbit point stay where they are)
             return
         if self.baseSection is None:
             return
         self.offset += d
         self._update()
-        # keep zoom/angle: slide the camera with the section
-        self.hook.js(f"window.Q2T4 && Q2T4.shiftView({d})")
+        # the camera and orbit point stay where they are: the section moves through the view
 
     def stepDistance(self):
         """◀ / ▶ (▼ / ▲) step: the manual distance, or (Auto) half the section width / thickness."""
@@ -5523,7 +5576,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
     def _snapOpts(self):
         return {"section": self.cbSnapSec.isChecked(), "surface": self.cbSnapSurf.isChecked(),
                 "drill": self.cbSnapDh.isChecked(), "strings": self.cbSnapStr.isChecked(),
-                "tol": self.spTol.value()}
+                "lines": self.cbSnapLine.isChecked(), "tol": self.spTol.value()}
 
     def _snapChanged(self, *_):
         self.hook.setSnap(**self._snapOpts())
@@ -5933,6 +5986,10 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         cur = cb.currentData()
         items = [("New wireframe", None)] + [(m.name, mid) for mid, m in self.hook.meshes.items()
                                              if not str(mid).startswith("bm:") and mid not in ("manual", "linking")]
+        if cur is None:
+            # the wireframe picked last, back in the list (it is taken out for a moment while it is redrawn after
+            # an edit - without this, Into fell back to New wireframe)
+            cur = getattr(self, "_wfPick", None)
         if [(cb.itemText(i), cb.itemData(i)) for i in range(cb.count())] != items:
             cb.blockSignals(True)
             cb.clear()
@@ -5943,6 +6000,24 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         cb.blockSignals(True)
         cb.setCurrentIndex(max(0, i))
         cb.blockSignals(False)
+
+    def _wfPicked(self, *_):
+        """Into changed (by the user or the tools, not by a refill): remembered, and the tools that depend on it
+        (Add triangles ...) rechecked straight away."""
+        cb = getattr(self, "cbWf", None)
+        if cb is not None:
+            self._wfPick = cb.currentData()
+        self._toolsSoon()
+
+    def _wfIntoForLayer(self, lid):
+        """A wireframe layer made the active layer, holding one wireframe: Into takes it (unless another wireframe
+        was picked there already)."""
+        hw = getattr(self, "hostedWf", None)
+        if hw is None or not lid or self.wfTarget() is not None:
+            return
+        mids = [m for m in hw.mids.get(lid, []) if m in self.hook.meshes]
+        if len(mids) == 1:
+            self._setActiveWf(mids[0])
 
     def _setActiveWf(self, mid):
         self._fillWfCombo()
@@ -7130,21 +7205,25 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         return True
 
     def openVectorFile(self, path, tables=None):
-        """A GeoPackage / shapefile (dropped, or added from a menu) is opened as it is - it is already a file QGIS
+        """A GeoPackage, shapefile, MapInfo .tab / .mif or ArcGIS File Geodatabase (a .gdb folder), dropped or
+        added from a menu, is opened as it is - it is already a file QGIS
         reads, so nothing is converted and nothing asked. It is read-only until editing is switched on with QGIS's
         pencil (core/lock.py); Save as… copies it if wanted:
         * its point, line and polygon tables become ordinary QGIS layers, in a QGIS group named after the file,
           shown in 3D (block-model points are drawn as blocks, as any block layer);
         * QGeo 3D wireframes in it (TIN / polyhedral tables) are opened from it: editable when it is (or becomes)
           the project's wireframes file, otherwise shown from the file;
-        * other TIN / polyhedral tables are shown as wireframes, read from the file."""
+        * other TIN / polyhedral tables (shapefile and File Geodatabase MultiPatch included) are shown as
+          wireframes, read from the file."""
         from osgeo import ogr
         from ..core.crs import gpkg_crs
+        path = path.rstrip("/\\") or path                 # a .gdb folder may come with a trailing separator
         ds = ogr.Open(path)
         if ds is None:
             self.plugin._msg(f"Could not open {os.path.basename(path)}", Qgis.MessageLevel.Warning, 8)
             return
-        if tables is None and not path.lower().endswith(".shp") and \
+        single = path.lower().endswith((".shp", ".tab", ".mif"))      # one layer a file
+        if tables is None and not single and \
                 any(r[2] for r in self.gpkgTableRows(path)):     # already open: change which tables are
             ds = None
             return self.gpkgTablesDialog(path)
@@ -7153,6 +7232,20 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         for i in range(ds.GetLayerCount()):
             L = ds.GetLayerByIndex(i)
             gt = ogr.GT_Flatten(L.GetGeomType())
+            if gt == ogr.wkbUnknown:                 # MultiPatch (shapefile, File Geodatabase): look at a feature
+                L.ResetReading()
+                f0 = L.GetNextFeature()
+                g0 = f0.GetGeometryRef() if f0 is not None else None
+                if g0 is not None:
+                    g0t = ogr.GT_Flatten(g0.GetGeometryType())
+                    if g0t in solid:
+                        gt = g0t
+                    elif g0t == ogr.wkbGeometryCollection and g0.Is3D() and g0.GetGeometryCount() and all(
+                            ogr.GT_Flatten(g0.GetGeometryRef(k).GetGeometryType()) in solid + (ogr.wkbPolygon,)
+                            for k in range(g0.GetGeometryCount())):
+                        gt = ogr.wkbTIN               # a large MultiPatch: strips / fans / triangles
+                f0 = g0 = None
+                L.ResetReading()
             if gt in solid:
                 tins.append((L.GetName(), [L.GetLayerDefn().GetFieldDefn(j).GetName()
                                            for j in range(L.GetLayerDefn().GetFieldCount())]))
@@ -7168,9 +7261,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         if tables is not None:                                       # chosen already (GeoPackage tables…)
             plain = [t for t in plain if t in tables]
             tins = [(n, f) for n, f in tins if n in tables]
-        elif len(rows) > 1 and not path.lower().endswith(".shp"):   # like a .tridb: tick the tables to open
+        elif len(rows) > 1 and not single:   # like a .tridb: tick the tables to open
             from .pickdialog import pick_items
-            sel = pick_items(self, "Open GeoPackage",
+            sel = pick_items(self, "Open " + ("File Geodatabase" if os.path.isdir(path) else "GeoPackage"),
                              f"<b>{os.path.basename(path)}</b> holds {len(rows)} tables. Tick the ones to open.",
                              [(lab, True, nm) for nm, lab in rows])
             if not sel:
@@ -7186,20 +7279,21 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             root = prj.layerTreeRoot()
             group = root.findGroup(base) or root.insertGroup(0, base)
             for t in plain:
-                src = path if path.lower().endswith(".shp") else f"{path}|layername={t}"
+                src = path if single else f"{path}|layername={t}"
                 ml = QgsVectorLayer(src, t if len(plain) > 1 or t != base else base, "ogr")
                 if not ml.isValid():
                     log(f"{path}: table {t} could not be read")
                     continue
+                if path.lower().endswith((".tab", ".mif")) and not ml.crs().authid().upper().startswith("EPSG:"):
+                    from ..core.crs import layer_epsg_crs
+                    c = layer_epsg_crs(path)               # MapInfo's own CRS numbers -> the matching EPSG code
+                    if c is not None:
+                        ml.setCrs(c)
                 prj.addMapLayer(ml, False)
                 group.addLayer(ml)
                 lids.append(ml.id())
-            if self.store.path is None:          # no strings file yet: its QGeo 3D strings are the one, editable
-                prj_ = QgsProject.instance()
-                for lid in list(lids):
-                    if self.qgeoStringsFile(prj_.mapLayer(lid)) and self.editStringsOf(lid):
-                        lids.remove(lid)
-                        break
+            # (QGeo 3D strings tables stay ordinary QGIS layers: QGeo 3D's tools edit them once their pencil is
+            #  on, and QGIS keeps their styling - a layer in QGIS is never taken over as a QGeo 3D-only object)
             if lids:
                 QTimer.singleShot(300, lambda: self._showIn3D(lids))
         qgeo_wf = any(n == "wireframes" and "wf_no" in f for n, f in tins)
@@ -7225,7 +7319,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         from ..core import mesh as meshio
         for t in others:                                 # read from the file, shown as wireframes, no questions
             try:
-                ml = QgsVectorLayer(path if path.lower().endswith(".shp") else f"{path}|layername={t}", t, "ogr")
+                ml = QgsVectorLayer(path if single else f"{path}|layername={t}", t, "ogr")
                 if not ml.isValid():
                     continue
                 mesh = meshio.read_qgis_layer(ml, self.projectCrs())
@@ -7323,48 +7417,6 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         except Exception:
             return None
         return src if src.lower().endswith(".gpkg") and os.path.exists(src) else None
-
-    def qgeoStringsFile(self, ml):
-        """The GeoPackage path if ml is a QGeo 3D strings table opened as a plain QGIS layer (not the strings file
-        QGeo 3D works in now), else None."""
-        if not isinstance(ml, QgsVectorLayer) or ml.providerType() != "ogr" or ml.fields().indexOf("string_no") < 0:
-            return None
-        parts = ml.source().split("|")
-        name = next((x.split("=", 1)[1] for x in parts[1:] if x.lower().startswith("layername=")), None)
-        if name != "strings" or not parts[0].lower().endswith(".gpkg"):
-            return None
-        norm = lambda x: os.path.normcase(os.path.abspath(x))    # noqa: E731
-        if self.store.path and norm(self.store.path) == norm(parts[0]):
-            return None
-        return parts[0]
-
-    def editStringsOf(self, layer_id):
-        """'Edit these strings in QGeo 3D': the layer's GeoPackage becomes the strings file (QGeo 3D's own strings
-        rows and tools take over from the plain QGIS layer, which is taken out so they aren't drawn twice)."""
-        prj = QgsProject.instance()
-        ml = prj.mapLayer(layer_id)
-        path = self.qgeoStringsFile(ml)
-        if not path:
-            return False
-        if self.store.layer is not None and self.store.layer.isEditable() and self.store.layer.isModified():
-            self.saveStrings(None)                       # what was being worked on is written first
-        try:
-            self.store.open(path, self.canvas.mapSettings().destinationCrs(), create_layer=False)
-        except Exception as e:
-            self.plugin._msg(f"Could not open the strings in {os.path.basename(path)}: {e}",
-                             Qgis.MessageLevel.Critical, 10)
-            return False
-        self.lblGpkg.setText(path)
-        node = prj.layerTreeRoot().findLayer(layer_id)
-        parent = node.parent() if node is not None else None
-        prj.removeMapLayer(layer_id)
-        if parent is not None and parent is not prj.layerTreeRoot() and not parent.children():
-            parent.parent().removeChildNode(parent)       # its folder, now empty
-        self.showSavedWireframes()
-        self._fillWfList()
-        self.plugin._msg(f"Editing the strings in {os.path.basename(path)} - Strings ▸ Strings file to go back to "
-                         "another file.", Qgis.MessageLevel.Success, 8)
-        return True
 
     def _showIn3D(self, lids, tries=6):
         """New QGIS layers ticked in the open 3D window (once Qgis2threejs has them), with 3D defaults."""
@@ -8401,10 +8453,19 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
     def _tieSig(recs, nos):
         import hashlib
         h = hashlib.md5(usedforsecurity=False)   # a change check, not security
+        own = [np.asarray(recs[n][2], float) for n in nos if n in recs]
+        own = np.vstack(own) if own else np.zeros((0, 3))
+        lo, hi = (own.min(axis=0) - 0.01, own.max(axis=0) + 0.01) if len(own) else (None, None)
         for no in sorted(recs):
             r = recs[no]
-            if not r[3] and no not in nos:
-                h.update(np.round(np.asarray(r[2], float), 3).tobytes())
+            if r[3] or no in nos or not len(own):
+                continue
+            # only an open string on two or more of this wireframe's own vertices is a tie line of it (match_ties):
+            # any other one drawn in the file, however far away, relinked every wireframe and undid its hand edits
+            p = np.asarray(r[2], float)
+            q = p[((p >= lo) & (p <= hi)).all(axis=1)]
+            if sum(float(np.abs(own - v).max(axis=1).min()) <= 0.01 for v in q) >= 2:
+                h.update(np.round(p, 3).tobytes())
         return h.hexdigest()
 
     @staticmethod
@@ -8449,6 +8510,12 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             tsig[self._wfKey(mid)] = self._tieSig(recs, info[0])
 
     def _autoRebuild(self):
+        try:
+            self._autoRebuildNow()
+        finally:
+            self._strBurstDone = True          # relinked or not, the edits so far are dealt with: the next one is new
+
+    def _autoRebuildNow(self):
         """Saved wireframes made by linking strings are linked again when one of their own strings has moved
         or a tie line has changed since the wireframe was shown or last linked (fingerprints - a wireframe
         trimmed by hand is not relinked until a string really moves). Ctrl+Z undoes it."""
@@ -8457,6 +8524,7 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
         recs = {r[0]: r for r in string_records(self.store)}
         ssig = self.__dict__.setdefault("_wfStrSigs", {})
         tsig = self.__dict__.setdefault("_wfTieSigs", {})
+        quiet_undo, self._quietRelink = getattr(self, "_quietRelink", False), False
         for mid, m in list(self.hook.meshes.items()):
             if not str(mid).startswith("built"):
                 continue
@@ -8472,11 +8540,11 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                 ssig[key], tsig[key] = s_now, t_now
                 self._gateBypass = True
                 try:
-                    self.rebuildWireframe(mid, quiet=True)
+                    self.rebuildWireframe(mid, quiet=True, attach="follow" if quiet_undo else True)
                 finally:
                     self._gateBypass = False
 
-    def rebuildWireframe(self, mid, quiet=False):
+    def rebuildWireframe(self, mid, quiet=False, attach=False):
         """Link a saved wireframe's strings again as they are now - same order, current tie lines - and close
         its ends again if it was closed. Replaces its triangles (undoable). Outlines sharing a section (a
         branching solid) are built again the way Build does it."""
@@ -8496,6 +8564,12 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                              Qgis.MessageLevel.Warning, 10)
             return
         ties = [r[2] for no, r in recs.items() if not r[3] and no not in nos and len(r[2]) >= 2]
+        opened = [n for n in nos if not recs[n][3]]
+        if opened and len(opened) < len(nos):            # an outline opened (cut, or down to its last 2 nodes)
+            self.plugin._msg(f"{m.name}: left as it was - string {', '.join(map(str, opened))} is no longer a closed "
+                             "outline. Close it (or Ctrl+Z), or link the other outlines again without it.",
+                             Qgis.MessageLevel.Warning, 10)
+            return
         try:
             cl = [wireframing.clean_string(recs[n][2], closed=True)[0] for n in nos if recs[n][3]]
             branching = len(cl) == len(nos) and any(len(g) > 1 for g in wireframing.group_sections(cl))
@@ -8509,7 +8583,9 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
             self.plugin._msg(f"{m.name}: rebuild failed - {e}", Qgis.MessageLevel.Critical, 10)
             return
         hand = mid in getattr(self, "_handEdits", set())
-        self._pushTriUndo(("mesh", mid, m))
+        # following an undo / redo of a string edit: part of that, no undo step of its own
+        if attach != "follow" and not (attach and self._attachToStringsUndo(mid, m)):
+            self._pushTriUndo(("mesh", mid, m))
         self._rebuildingWf = True
         try:
             done = self._replaceMesh(
@@ -9213,6 +9289,12 @@ class Q2T4Dock(ToolsMixin, LeapfrogMixin, QDockWidget):
                     self.hook.setTubes(name, None)
                 for name in list(getattr(self.hook, "labels", {})):
                     self.hook.setLabels(name, None)
+            # undo / redo and the picks go with the project: wireframes are numbered built1, built2 ... in every one,
+            # so an old step would put the last project's shape into this one's wireframe, and save it
+            self._triUndo, self._redo = [], []
+            self._strLast = self._strFresh = self._undoFile = None
+            self._strBurst, self._quietRelink = [], False
+            self._tinNodes, self._wfPick, self._pickTarget = {}, None, None
             self._unwatchBmStyles()
             self.imports = {}
             self.bm, self.bmId = None, None
